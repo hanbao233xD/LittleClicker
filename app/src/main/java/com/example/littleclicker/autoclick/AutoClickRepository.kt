@@ -42,6 +42,7 @@ object AutoClickRepository {
         val points: List<AutoClickPointPayload>? = null,
         val cycleCount: Int? = null,
         val layoutLocked: Boolean? = null,
+        val panelCollapsed: Boolean? = null,
         val runMode: String? = null,
         val loopIntervalDelayMs: Long? = null,
         val clickRandomOffsetPx: Int? = null,
@@ -59,14 +60,7 @@ object AutoClickRepository {
 
         val profiles = listProfiles(context)
         if (profiles.isEmpty()) {
-            val created = AutoClickProfile(
-                id = DEFAULT_PROFILE_ID,
-                name = DEFAULT_PROFILE_NAME,
-                points = emptyList(),
-                cycleCount = 1,
-                startAtMillis = null,
-                updatedAt = System.currentTimeMillis()
-            )
+            val created = AutoClickProfile(id = DEFAULT_PROFILE_ID, name = DEFAULT_PROFILE_NAME)
             saveProfile(context, created, makeActive = true)
             return created
         }
@@ -101,12 +95,9 @@ object AutoClickRepository {
         profile: AutoClickProfile,
         makeActive: Boolean = true,
     ) {
-        val normalized = profile.copy(
+        val normalized = profile.normalized().copy(
             id = profile.id.ifBlank { DEFAULT_PROFILE_ID },
             name = profile.name.ifBlank { "未命名配置" },
-            ntpServerHost = profile.ntpServerHost.ifBlank { DEFAULT_NTP_SERVER_HOST },
-            scheduleAdvanceMs = profile.scheduleAdvanceMs.coerceAtLeast(0L),
-            scheduleRuleHms = normalizeScheduleRuleHms(profile.scheduleRuleHms),
             updatedAt = System.currentTimeMillis()
         )
 
@@ -149,31 +140,21 @@ object AutoClickRepository {
 
     fun profileFromJson(json: String): AutoClickProfile {
         val payload = gson.fromJson(json, AutoClickProfilePayload::class.java) ?: AutoClickProfilePayload()
-        val normalizedPoints = payload.points.orEmpty().mapIndexed { index, point ->
-            val x = (point.x ?: 0).coerceAtLeast(0)
-            val y = (point.y ?: 0).coerceAtLeast(0)
-            val actionType = parseActionType(point.actionType)
+        // 旧版本文件可能缺字段：先按默认值补齐，再统一裁剪。
+        val points = payload.points.orEmpty().mapIndexed { index, point ->
             AutoClickPoint(
                 id = (point.id ?: (index + 1)).coerceAtLeast(1),
-                x = x,
-                y = y,
-                actionType = actionType,
-                endX = if (actionType == AutoClickActionType.Swipe) {
-                    (point.endX ?: (x + 200)).coerceAtLeast(0)
-                } else {
-                    null
-                },
-                endY = if (actionType == AutoClickActionType.Swipe) {
-                    (point.endY ?: y).coerceAtLeast(0)
-                } else {
-                    null
-                },
-                delayMs = (point.delayMs ?: 200L).coerceAtLeast(0L),
-                touchDurationMs = (point.touchDurationMs ?: 50L).coerceAtLeast(1L),
-                repeatCount = (point.repeatCount ?: 1).coerceAtLeast(1),
+                x = point.x ?: 0,
+                y = point.y ?: 0,
+                actionType = parseActionType(point.actionType),
+                endX = point.endX,
+                endY = point.endY,
+                delayMs = point.delayMs ?: 200L,
+                touchDurationMs = point.touchDurationMs ?: 50L,
+                repeatCount = point.repeatCount ?: 1,
                 targetText = point.targetText ?: "",
-                textFindRetryCount = (point.textFindRetryCount ?: DEFAULT_TEXT_FIND_RETRY_COUNT).coerceAtLeast(0),
-                textFindRetryDelayMs = (point.textFindRetryDelayMs ?: DEFAULT_TEXT_FIND_RETRY_DELAY_MS).coerceAtLeast(0L),
+                textFindRetryCount = point.textFindRetryCount ?: DEFAULT_TEXT_FIND_RETRY_COUNT,
+                textFindRetryDelayMs = point.textFindRetryDelayMs ?: DEFAULT_TEXT_FIND_RETRY_DELAY_MS,
                 continuousRetry = point.continuousRetry ?: false
             )
         }
@@ -181,20 +162,21 @@ object AutoClickRepository {
         return AutoClickProfile(
             id = payload.id?.takeIf { it.isNotBlank() } ?: DEFAULT_PROFILE_ID,
             name = payload.name?.takeIf { it.isNotBlank() } ?: DEFAULT_PROFILE_NAME,
-            points = normalizedPoints,
-            cycleCount = (payload.cycleCount ?: 1).coerceAtLeast(1),
+            points = points,
+            cycleCount = payload.cycleCount ?: 1,
             layoutLocked = payload.layoutLocked ?: false,
+            panelCollapsed = payload.panelCollapsed ?: false,
             runMode = parseRunMode(payload.runMode),
-            loopIntervalDelayMs = (payload.loopIntervalDelayMs ?: DEFAULT_LOOP_INTERVAL_DELAY_MS).coerceAtLeast(0L),
-            clickRandomOffsetPx = (payload.clickRandomOffsetPx ?: DEFAULT_CLICK_RANDOM_OFFSET_PX).coerceAtLeast(0),
-            randomDelayMs = (payload.randomDelayMs ?: DEFAULT_RANDOM_DELAY_MS).coerceAtLeast(0L),
+            loopIntervalDelayMs = payload.loopIntervalDelayMs ?: DEFAULT_LOOP_INTERVAL_DELAY_MS,
+            clickRandomOffsetPx = payload.clickRandomOffsetPx ?: DEFAULT_CLICK_RANDOM_OFFSET_PX,
+            randomDelayMs = payload.randomDelayMs ?: DEFAULT_RANDOM_DELAY_MS,
             recordingMode = parseRecordingMode(payload.recordingMode),
-            ntpServerHost = payload.ntpServerHost?.takeIf { it.isNotBlank() } ?: DEFAULT_NTP_SERVER_HOST,
-            scheduleAdvanceMs = (payload.scheduleAdvanceMs ?: DEFAULT_SCHEDULE_ADVANCE_MS).coerceAtLeast(0L),
-            scheduleRuleHms = normalizeScheduleRuleHms(payload.scheduleRuleHms),
+            ntpServerHost = payload.ntpServerHost ?: DEFAULT_NTP_SERVER_HOST,
+            scheduleAdvanceMs = payload.scheduleAdvanceMs ?: DEFAULT_SCHEDULE_ADVANCE_MS,
+            scheduleRuleHms = payload.scheduleRuleHms,
             startAtMillis = payload.startAtMillis,
             updatedAt = payload.updatedAt ?: System.currentTimeMillis()
-        )
+        ).normalized()
     }
 
     private fun migrateLegacyProfileIfNeeded(context: Context) {
@@ -247,22 +229,18 @@ object AutoClickRepository {
         file.writeText(gson.toJson(state))
     }
 
+    private val UNSAFE_FILE_NAME_CHARS = Regex("[^a-zA-Z0-9._-]")
+
     private fun sanitizeFileName(raw: String): String {
         if (raw.isBlank()) return DEFAULT_PROFILE_ID
-        return raw.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return raw.replace(UNSAFE_FILE_NAME_CHARS, "_")
     }
 
     private fun parseActionType(raw: String?): AutoClickActionType {
-        return when {
-            raw.equals("Swipe", ignoreCase = true) -> AutoClickActionType.Swipe
-            raw.equals("Home", ignoreCase = true) -> AutoClickActionType.Home
-            raw.equals("Back", ignoreCase = true) -> AutoClickActionType.Back
-            raw.equals("Recents", ignoreCase = true) ||
-                raw.equals("Recent", ignoreCase = true) ||
-                raw.equals("多任务", ignoreCase = true) -> AutoClickActionType.Recents
-            raw.equals("TextClick", ignoreCase = true) -> AutoClickActionType.TextClick
-            else -> AutoClickActionType.Click
-        }
+        // 兼容旧版本写入的别名。
+        if (raw.equals("Recent", ignoreCase = true) || raw == "多任务") return AutoClickActionType.Recents
+        return AutoClickActionType.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+            ?: AutoClickActionType.Click
     }
 
     private fun parseRunMode(raw: String?): AutoClickRunMode {
@@ -279,13 +257,5 @@ object AutoClickRepository {
         } else {
             AutoClickRecordingMode.RecordAndPassThrough
         }
-    }
-
-    private fun normalizeScheduleRuleHms(raw: String?): String? {
-        val value = raw?.trim().orEmpty()
-        if (value.isEmpty()) return null
-        return Regex("""^\d{2}:\d{2}:\d{2}$""")
-            .takeIf { it.matches(value) }
-            ?.let { value }
     }
 }

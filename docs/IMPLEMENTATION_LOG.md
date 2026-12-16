@@ -1266,3 +1266,22 @@
   - UI 验证：页面显示真实一言与出处、NTP 校准状态、底部全局配置开关，深色布局正常。
   - 所有临时启动探针、日志埋点与测试包名后缀均已移除；最终安装包位于 `app/build/outputs/apk/debug/app-debug.apk`。
   - 本机直连 Google Maven 出现 TLS 失败，验证使用构建目录内的临时镜像初始化脚本，未修改项目仓库配置。
+
+## 2026-12-16（核心代码清理与重复逻辑合并）
+- 目标：在不改变功能的前提下清理冗余与重复代码（净删除约 1100 行）。
+- 结构调整：
+  - `AutoClickModels` 新增 `AutoClickPoint.normalized()` / `AutoClickProfile.normalized()`、`resolvedEndX/Y`、`AutoClickRunState.isExecuting`，作为字段裁剪与滑动终点缺省值的唯一来源；删除未被执行逻辑使用的 `AutoClickStep` / `expandExecutionSteps`。
+  - `AutoClickCoordinator`：用 `updatePoint(id) { copy(...) }` 替代 13 参数的 `updatePointConfig`；另存/空配置/导入/复制共用 `forkProfile` + `activateNewProfile`；运行状态统一经 `setRuntime` 设置。
+  - 新增 `ui/ActionDialogs.kt`，动作管理页与动作悬浮窗共用“编辑动作”“添加动作”弹窗（悬浮窗额外启用二次确认删除）。
+  - `FloatingWindowService`：三份点位气泡创建代码合并为 `createBubbleOverlay`；`FLAG_NOT_TOUCHABLE` 切换统一为 `LayoutParams.setTouchable`；删除未使用的 `ActionItemRow`、面板/气泡的无用回调参数。
+  - `AutoClickAccessibilityService`：点击/滑动手势派发合并为 `dispatchStroke`，取消与暂停检查合并为 `checkpoint` / `throwIfStopRequested`。
+  - `AutoClickRepository`：反序列化复用统一规范化逻辑，动作类型按枚举名解析（保留 `Recent`、`多任务` 旧别名）。
+- 修复问题：
+  - 配置反序列化遗漏 `panelCollapsed`，悬浮窗折叠状态重启后总是丢失。
+  - 自动保存每秒无条件写盘并刷新 `updatedAt`；现仅在内存配置与上次落盘内容不同时写入。
+  - 删除活动配置时，自动保存可能在删除与切换之间把已删除的配置重新写回；删除与切换现于同一把保存锁内完成。
+  - 关闭编辑动作弹窗后，若处于录制/执行中，悬浮面板会保持不可触摸，无法点击停止；现在弹窗关闭后面板总是恢复可触摸。
+- 验证结果：
+  - `./gradlew :app:testDebugUnitTest :app:assembleDebug` 通过（26 项单元测试，新增 `panelCollapsed` 往返与非法字段裁剪用例）。
+  - 当前环境未连接 Android 设备，未执行安装、logcat 与真机交互验证。
+

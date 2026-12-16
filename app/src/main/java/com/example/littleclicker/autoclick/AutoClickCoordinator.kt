@@ -38,6 +38,8 @@ object AutoClickCoordinator {
     private var timeSyncJob: Job? = null
     private var timeSyncTargetServer: String? = null
     private var autoSaveJob: Job? = null
+    /** 最近一次写入磁盘的活动配置，用于跳过无变化的自动保存。受 [saveLock] 保护。 */
+    private var lastPersistedProfile: AutoClickProfile? = null
     @Volatile
     private var overlayCoordinateOffsetX: Int = 0
     @Volatile
@@ -78,6 +80,7 @@ object AutoClickCoordinator {
         } else {
             loaded
         }
+        lastPersistedProfile = _profile.value
         refreshProfiles()
         initialized = true
         refreshTimeSyncServerFromProfile()
@@ -91,15 +94,16 @@ object AutoClickCoordinator {
         _profiles.value = AutoClickRepository.listProfiles(context)
     }
 
-    fun loadProfile(profileId: String): Result<AutoClickProfile> {
-        val context = appContext ?: return Result.failure(IllegalStateException("Coordinator not initialized"))
-
-        return runCatching {
+    fun loadProfile(profileId: String): Result<AutoClickProfile> = withAppContext { context ->
+        runCatching {
             stop()
             val loaded = AutoClickRepository.loadProfile(context, profileId)
                 ?: throw IllegalArgumentException("找不到指定配置")
             AutoClickRepository.setActiveProfileId(context, loaded.id)
-            _profile.value = loaded
+            synchronized(saveLock) {
+                _profile.value = loaded
+                lastPersistedProfile = loaded
+            }
             refreshProfiles()
             refreshTimeSyncServerFromProfile()
             syncNtpTime(force = false)
@@ -108,137 +112,61 @@ object AutoClickCoordinator {
         }
     }
 
-    fun saveAsNewProfile(name: String): Result<AutoClickProfile> {
-        val context = appContext ?: return Result.failure(IllegalStateException("Coordinator not initialized"))
+    fun saveAsNewProfile(name: String): Result<AutoClickProfile> = withAppContext { context ->
         stop()
-        val base = _profile.value
-        val now = System.currentTimeMillis()
-        val currentProfiles = AutoClickRepository.listProfiles(context)
-        val newProfile = base.copy(
-            id = generateProfileId(now),
-            name = name.ifBlank { nextDefaultProfileName(currentProfiles) },
-            startAtMillis = null,
-            scheduleRuleHms = null,
-            updatedAt = now
-        )
-
-        return runCatching {
-            persistProfileToStorage(context, newProfile, makeActive = true)
-            _profile.value = newProfile
-            refreshProfiles()
-            refreshTimeSyncServerFromProfile()
-            _runtime.value = AutoClickRuntime(
-                state = AutoClickRunState.Idle,
-                message = "已切换到新配置：${newProfile.name}"
-            )
-            newProfile
-        }
+        val newProfile = forkProfile(_profile.value, name.ifBlank { nextAutoProfileName(context) })
+        runCatching { activateNewProfile(context, newProfile, "已切换到新配置：${newProfile.name}") }
     }
 
-    fun saveAsEmptyProfile(name: String): Result<AutoClickProfile> {
-        val context = appContext ?: return Result.failure(IllegalStateException("Coordinator not initialized"))
+    fun saveAsEmptyProfile(name: String): Result<AutoClickProfile> = withAppContext { context ->
         stop()
-        val base = _profile.value
-        val now = System.currentTimeMillis()
-        val currentProfiles = AutoClickRepository.listProfiles(context)
-        val newProfile = base.copy(
-            id = generateProfileId(now),
-            name = name.ifBlank { nextDefaultProfileName(currentProfiles) },
-            points = emptyList(),
-            startAtMillis = null,
-            scheduleRuleHms = null,
-            updatedAt = now
-        )
-
-        return runCatching {
-            persistProfileToStorage(context, newProfile, makeActive = true)
-            _profile.value = newProfile
-            refreshProfiles()
-            refreshTimeSyncServerFromProfile()
-            _runtime.value = AutoClickRuntime(
-                state = AutoClickRunState.Idle,
-                message = "已保存为空配置：${newProfile.name}"
-            )
-            newProfile
-        }
+        val newProfile = forkProfile(_profile.value, name.ifBlank { nextAutoProfileName(context) })
+            .copy(points = emptyList())
+        runCatching { activateNewProfile(context, newProfile, "已保存为空配置：${newProfile.name}") }
     }
 
-    fun importProfile(json: String): Result<AutoClickProfile> {
-        val context = appContext ?: return Result.failure(IllegalStateException("Coordinator not initialized"))
-        return runCatching {
+    fun importProfile(json: String): Result<AutoClickProfile> = withAppContext { context ->
+        runCatching {
             val parsed = AutoClickRepository.profileFromJson(json)
             stop()
-            val now = System.currentTimeMillis()
-            AutoClickRepository.listProfiles(context)
-            val finalName = "${parsed.name}_导入"
-            val newProfile = parsed.copy(
-                id = generateProfileId(now),
-                name = finalName,
-                startAtMillis = null,
-                scheduleRuleHms = null,
-                updatedAt = now
-            )
-            persistProfileToStorage(context, newProfile, makeActive = true)
-            _profile.value = newProfile
-            refreshProfiles()
-            refreshTimeSyncServerFromProfile()
-            _runtime.value = AutoClickRuntime(
-                state = AutoClickRunState.Idle,
-                message = "已导入配置：${newProfile.name}"
-            )
-            newProfile
+            val newProfile = forkProfile(parsed, "${parsed.name}_导入")
+            activateNewProfile(context, newProfile, "已导入配置：${newProfile.name}")
         }
     }
 
-    fun deleteProfile(profileId: String): Result<AutoClickProfile> {
-        val context = appContext ?: return Result.failure(IllegalStateException("Coordinator not initialized"))
-
-        return runCatching {
+    fun deleteProfile(profileId: String): Result<AutoClickProfile> = withAppContext { context ->
+        runCatching {
             val activeId = AutoClickRepository.getActiveProfileId(context)
             val isDeletedActive = activeId == null || activeId == profileId || _profile.value.id == profileId
             if (isDeletedActive) stop()
-            val deleted = deleteProfileFromStorage(context, profileId)
-            if (!deleted) {
-                throw IllegalArgumentException("删除失败：配置不存在")
+            // 删除与切换在同一把锁内完成，防止自动保存把刚删除的配置重新写回磁盘。
+            val nextActive = synchronized(saveLock) {
+                if (!AutoClickRepository.deleteProfile(context, profileId)) {
+                    throw IllegalArgumentException("删除失败：配置不存在")
+                }
+                val remaining = AutoClickRepository.listProfiles(context)
+                val next = when {
+                    remaining.isEmpty() -> AutoClickProfile(
+                        id = generateProfileId(System.currentTimeMillis()),
+                        name = nextAutoProfileName(0),
+                    ).also { persistProfileToStorage(context, it, makeActive = true) }
+
+                    isDeletedActive -> remaining.first().also {
+                        AutoClickRepository.setActiveProfileId(context, it.id)
+                    }
+
+                    // 删除的是非活动配置：保留内存中的当前配置（可能含未落盘的修改）。
+                    else -> _profile.value
+                }
+                _profile.value = next
+                if (isDeletedActive) lastPersistedProfile = next
+                next
             }
 
-            val remaining = AutoClickRepository.listProfiles(context)
-
-            val nextActive = when {
-                remaining.isEmpty() -> {
-                    val now = System.currentTimeMillis()
-                    val created = AutoClickProfile(
-                        id = generateProfileId(now),
-                        name = nextDefaultProfileName(emptyList()),
-                        points = emptyList(),
-                        cycleCount = 1,
-                        startAtMillis = null,
-                        updatedAt = now
-                    )
-                    persistProfileToStorage(context, created, makeActive = true)
-                    created
-                }
-
-                isDeletedActive -> {
-                    val fallback = remaining.first()
-                    AutoClickRepository.setActiveProfileId(context, fallback.id)
-                    fallback
-                }
-
-                else -> {
-                    AutoClickRepository.loadProfile(context, _profile.value.id)
-                        ?: remaining.first()
-                }
-            }
-
+            refreshTimeSyncServerFromProfile()
             if (isDeletedActive) {
-                _profile.value = nextActive
-                refreshTimeSyncServerFromProfile()
                 syncNtpTime(force = false)
                 restoreScheduleForCurrentProfile()
-            } else {
-                _profile.value = nextActive
-                refreshTimeSyncServerFromProfile()
             }
             refreshProfiles()
             _runtime.value = AutoClickRuntime(
@@ -249,34 +177,24 @@ object AutoClickCoordinator {
         }
     }
 
-    fun duplicateProfile(profileId: String): Result<AutoClickProfile> {
-        val context = appContext ?: return Result.failure(IllegalStateException("Coordinator not initialized"))
-
-        return runCatching {
+    fun duplicateProfile(profileId: String): Result<AutoClickProfile> = withAppContext { context ->
+        runCatching {
             val source = AutoClickRepository.loadProfile(context, profileId)
                 ?: throw IllegalArgumentException("复制失败：找不到指定配置")
-            val now = System.currentTimeMillis()
-            val duplicated = source.copy(
-                id = generateProfileId(now),
-                name = "${source.name}_副本",
-                startAtMillis = null,
-                scheduleRuleHms = null,
-                updatedAt = now
-            )
+            val duplicated = forkProfile(source, "${source.name}_副本")
             persistProfileToStorage(context, duplicated, makeActive = false)
             refreshProfiles()
             duplicated
         }
     }
 
-    fun renameProfile(profileId: String, newName: String): Result<AutoClickProfile> {
-        val context = appContext ?: return Result.failure(IllegalStateException("Coordinator not initialized"))
+    fun renameProfile(profileId: String, newName: String): Result<AutoClickProfile> = withAppContext { context ->
         val normalizedName = newName.trim()
         if (normalizedName.isBlank()) {
-            return Result.failure(IllegalArgumentException("配置名称不能为空"))
+            return@withAppContext Result.failure(IllegalArgumentException("配置名称不能为空"))
         }
 
-        return runCatching {
+        runCatching {
             val stored = AutoClickRepository.loadProfile(context, profileId)
                 ?: throw IllegalArgumentException("重命名失败：找不到指定配置")
             val activeId = AutoClickRepository.getActiveProfileId(context)
@@ -296,16 +214,15 @@ object AutoClickCoordinator {
     }
 
     fun addAction(actionType: AutoClickActionType): AutoClickPoint {
-        var created: AutoClickPoint? = null
-        updateProfile { current ->
-            val next = createPoint(
-                current = current,
-                actionType = actionType
-            )
-            created = next
-            current.copy(points = current.points + next)
+        // 新坐标点沿对角线错开，避免与已有点位重叠。
+        val base = 240 + _profile.value.points.size * 120
+        return appendPoint { nextId ->
+            if (actionType.usesScreenCoordinates) {
+                AutoClickPoint(id = nextId, x = base, y = base, actionType = actionType).normalized()
+            } else {
+                AutoClickPoint(id = nextId, x = 0, y = 0, actionType = actionType)
+            }
         }
-        return requireNotNull(created) { "新增动作失败：未生成动作点" }
     }
 
     fun addRecordedAction(
@@ -327,32 +244,18 @@ object AutoClickCoordinator {
             (actionStartedAt - (recordState.lastTapAtMillis ?: actionStartedAt)).coerceAtLeast(0L)
         }
 
-        var created: AutoClickPoint? = null
-        updateProfile { current ->
-            val nextId = (current.points.maxOfOrNull { it.id } ?: 0) + 1
-            val safeStartX = startX.coerceAtLeast(0)
-            val safeStartY = startY.coerceAtLeast(0)
-            val point = AutoClickPoint(
+        val created = appendPoint { nextId ->
+            AutoClickPoint(
                 id = nextId,
-                x = safeStartX,
-                y = safeStartY,
+                x = startX,
+                y = startY,
                 actionType = actionType,
-                endX = if (actionType == AutoClickActionType.Swipe) {
-                    (endX ?: safeStartX).coerceAtLeast(0)
-                } else {
-                    null
-                },
-                endY = if (actionType == AutoClickActionType.Swipe) {
-                    (endY ?: safeStartY).coerceAtLeast(0)
-                } else {
-                    null
-                },
+                // 录制的滑动未提供终点时视为原地滑动，而不是缺省的向右 200px。
+                endX = endX ?: startX,
+                endY = endY ?: startY,
                 delayMs = delay,
-                touchDurationMs = (touchDurationMs ?: 50L).coerceAtLeast(1L),
-                repeatCount = 1
-            )
-            created = point
-            current.copy(points = current.points + point)
+                touchDurationMs = touchDurationMs ?: 50L,
+            ).normalized()
         }
 
         _recording.value = AutoClickRecordingState(
@@ -365,21 +268,12 @@ object AutoClickCoordinator {
 
     fun startRecording(): Boolean {
         if (_recording.value.isRecording) return false
-        if (_runtime.value.state == AutoClickRunState.Running ||
-            _runtime.value.state == AutoClickRunState.Paused ||
-            AutoClickAccessibilityService.isExecuting()
-        ) {
-            _runtime.value = AutoClickRuntime(
-                state = AutoClickRunState.Failed,
-                message = "执行中不可录制，请先停止"
-            )
+        if (_runtime.value.state.isExecuting || AutoClickAccessibilityService.isExecuting()) {
+            setRuntime(AutoClickRunState.Failed, "执行中不可录制，请先停止")
             return false
         }
         _recording.value = AutoClickRecordingState(isRecording = true)
-        _runtime.value = AutoClickRuntime(
-            state = AutoClickRunState.Idle,
-            message = "录制中：点击屏幕可添加动作"
-        )
+        setRuntime(AutoClickRunState.Idle, "录制中：点击屏幕可添加动作")
         return true
     }
 
@@ -387,25 +281,14 @@ object AutoClickCoordinator {
         if (!_recording.value.isRecording) return false
         val count = _recording.value.recordedCount
         _recording.value = AutoClickRecordingState(isRecording = false)
-        _runtime.value = AutoClickRuntime(
-            state = AutoClickRunState.Idle,
-            message = "录制结束，共记录 $count 个动作"
-        )
+        setRuntime(AutoClickRunState.Idle, "录制结束，共记录 $count 个动作")
         return true
     }
 
     fun removeLatestPoint(): AutoClickPoint? {
-        var removed: AutoClickPoint? = null
-        updateProfile { current ->
-            val latest = current.points.lastOrNull()
-            removed = latest
-            if (latest == null) {
-                current
-            } else {
-                current.copy(points = current.points.dropLast(1))
-            }
-        }
-        return removed
+        val latest = _profile.value.points.lastOrNull() ?: return null
+        removePoint(latest.id)
+        return latest
     }
 
     fun removePoint(pointId: Int) {
@@ -433,69 +316,13 @@ object AutoClickCoordinator {
         }
 
         if (!moved) return Result.success(false)
-        return saveProfile().fold(
-            onSuccess = { Result.success(true) },
-            onFailure = { Result.failure(it) }
-        )
+        return saveProfile().map { true }
     }
 
-    fun updatePointConfig(
-        pointId: Int,
-        x: Int? = null,
-        y: Int? = null,
-        actionType: AutoClickActionType? = null,
-        endX: Int? = null,
-        endY: Int? = null,
-        delayMs: Long? = null,
-        touchDurationMs: Long? = null,
-        repeatCount: Int? = null,
-        targetText: String? = null,
-        textFindRetryCount: Int? = null,
-        textFindRetryDelayMs: Long? = null,
-        continuousRetry: Boolean? = null,
-    ) {
+    /** 修改指定动作；结果会经过统一的范围裁剪。 */
+    fun updatePoint(pointId: Int, transform: (AutoClickPoint) -> AutoClickPoint) {
         updateProfile { current ->
-            current.copy(
-                points = current.points.map { point ->
-                    if (point.id != pointId) {
-                        point
-                    } else {
-                        val resolvedType = actionType ?: point.actionType
-                        val resolvedX = x?.coerceAtLeast(0) ?: point.x
-                        val resolvedY = y?.coerceAtLeast(0) ?: point.y
-                        val resolvedEndX = when (resolvedType) {
-                            AutoClickActionType.Click -> null
-                            AutoClickActionType.Swipe -> (endX ?: point.endX ?: (resolvedX + 200)).coerceAtLeast(0)
-                            AutoClickActionType.Home -> null
-                            AutoClickActionType.Back -> null
-                            AutoClickActionType.Recents -> null
-                            AutoClickActionType.TextClick -> null
-                        }
-                        val resolvedEndY = when (resolvedType) {
-                            AutoClickActionType.Click -> null
-                            AutoClickActionType.Swipe -> (endY ?: point.endY ?: resolvedY).coerceAtLeast(0)
-                            AutoClickActionType.Home -> null
-                            AutoClickActionType.Back -> null
-                            AutoClickActionType.Recents -> null
-                            AutoClickActionType.TextClick -> null
-                        }
-                        point.copy(
-                            x = resolvedX,
-                            y = resolvedY,
-                            actionType = resolvedType,
-                            endX = resolvedEndX,
-                            endY = resolvedEndY,
-                            delayMs = delayMs?.coerceAtLeast(0L) ?: point.delayMs,
-                            touchDurationMs = touchDurationMs?.coerceAtLeast(1L) ?: point.touchDurationMs,
-                            repeatCount = repeatCount?.coerceAtLeast(1) ?: point.repeatCount,
-                            targetText = targetText ?: point.targetText,
-                            textFindRetryCount = textFindRetryCount?.coerceAtLeast(0) ?: point.textFindRetryCount,
-                            textFindRetryDelayMs = textFindRetryDelayMs?.coerceAtLeast(0L) ?: point.textFindRetryDelayMs,
-                            continuousRetry = continuousRetry ?: point.continuousRetry
-                        )
-                    }
-                }
-            )
+            current.copy(points = current.points.map { if (it.id == pointId) transform(it) else it })
         }
     }
 
@@ -507,7 +334,7 @@ object AutoClickCoordinator {
 
     fun updateCycleCount(cycleCount: Int) {
         updateProfile { current ->
-            current.copy(cycleCount = cycleCount.coerceAtLeast(1))
+            current.copy(cycleCount = cycleCount)
         }
     }
 
@@ -531,25 +358,25 @@ object AutoClickCoordinator {
 
     fun updateLoopIntervalDelay(loopIntervalDelayMs: Long) {
         updateProfile { current ->
-            current.copy(loopIntervalDelayMs = loopIntervalDelayMs.coerceAtLeast(0L))
+            current.copy(loopIntervalDelayMs = loopIntervalDelayMs)
         }
     }
 
     fun updateClickRandomOffsetPx(clickRandomOffsetPx: Int) {
         updateProfile { current ->
-            current.copy(clickRandomOffsetPx = clickRandomOffsetPx.coerceAtLeast(0))
+            current.copy(clickRandomOffsetPx = clickRandomOffsetPx)
         }
     }
 
     fun updateRandomDelayMs(randomDelayMs: Long) {
         updateProfile { current ->
-            current.copy(randomDelayMs = randomDelayMs.coerceAtLeast(0L))
+            current.copy(randomDelayMs = randomDelayMs)
         }
     }
 
     fun updateScheduleAdvanceMs(scheduleAdvanceMs: Long) {
         updateProfile { current ->
-            current.copy(scheduleAdvanceMs = scheduleAdvanceMs.coerceAtLeast(0L))
+            current.copy(scheduleAdvanceMs = scheduleAdvanceMs)
         }
     }
 
@@ -577,7 +404,7 @@ object AutoClickCoordinator {
 
     @Synchronized
     fun syncNtpTime(force: Boolean = true) {
-        val targetServer = _profile.value.ntpServerHost.ifBlank { DEFAULT_NTP_SERVER_HOST }
+        val targetServer = currentNtpServer()
         if (!force && _timeSync.value.serverHost == targetServer && _timeSync.value.isSynced) {
             return
         }
@@ -598,7 +425,7 @@ object AutoClickCoordinator {
             runCatching {
                 SntpClient.query(targetServer)
             }.onSuccess { result ->
-                if (_profile.value.ntpServerHost.ifBlank { DEFAULT_NTP_SERVER_HOST } != targetServer) return@launch
+                if (currentNtpServer() != targetServer) return@launch
                 _timeSync.value = TimeSyncState(
                     serverHost = result.serverHost,
                     isSynced = true,
@@ -609,7 +436,7 @@ object AutoClickCoordinator {
                 )
             }.onFailure { error ->
                 if (error is CancellationException) throw error
-                if (_profile.value.ntpServerHost.ifBlank { DEFAULT_NTP_SERVER_HOST } != targetServer) return@launch
+                if (currentNtpServer() != targetServer) return@launch
                 val previous = _timeSync.value
                 _timeSync.value = if (previous.isSynced && previous.serverHost == targetServer) {
                     // 刷新失败时保留此前偏移，避免临近触发时突然跳回本机时间。
@@ -626,19 +453,13 @@ object AutoClickCoordinator {
         }
     }
 
-    fun currentAlignedNowMillis(): Long {
-        val sync = _timeSync.value
-        return System.currentTimeMillis() + sync.offsetMillis
-    }
+    fun currentAlignedNowMillis(): Long = System.currentTimeMillis() + _timeSync.value.offsetMillis
 
     fun clearScheduleTime() {
         cancelSchedule()
         updateProfile { current -> current.copy(startAtMillis = null, scheduleRuleHms = null) }
         saveProfile()
-        _runtime.value = AutoClickRuntime(
-            state = AutoClickRunState.Idle,
-            message = "检测到App重启，已清除定时"
-        )
+        setRuntime(AutoClickRunState.Idle, "检测到App重启，已清除定时")
     }
 
     fun scheduleAtHms(hour: Int, minute: Int, second: Int): ScheduleAtHmsResult {
@@ -684,43 +505,29 @@ object AutoClickCoordinator {
         consumePendingSchedule(persistImmediately = false)
 
         if (_recording.value.isRecording) {
-            _runtime.value = AutoClickRuntime(
-                state = AutoClickRunState.Failed,
-                message = "录制中，禁止执行脚本"
-            )
+            setRuntime(AutoClickRunState.Failed, "录制中，禁止执行脚本")
             return false
         }
 
         val profileSnapshot = _profile.value
         if (profileSnapshot.points.isEmpty()) {
-            _runtime.value = AutoClickRuntime(
-                state = AutoClickRunState.Failed,
-                message = "请先添加至少一个点击点"
-            )
+            setRuntime(AutoClickRunState.Failed, "请先添加至少一个点击点")
             return false
         }
 
         val started = AutoClickAccessibilityService.start(profileSnapshot)
-        _runtime.value = if (started) {
+        if (started) {
             val runModeLabel = when (profileSnapshot.runMode) {
-                AutoClickRunMode.RunOnce -> "运行一次（${profileSnapshot.cycleCount.coerceAtLeast(1)}次）"
+                AutoClickRunMode.RunOnce -> "运行一次（${profileSnapshot.cycleCount}次）"
                 AutoClickRunMode.LoopUntilStopped -> "循环运行"
             }
-            AutoClickRuntime(
-                state = AutoClickRunState.Running,
-                message = if (fromSchedule) {
-                    "定时触发，按运行方式：$runModeLabel"
-                } else {
-                    "正在执行自动点击（$runModeLabel）"
-                }
+            setRuntime(
+                AutoClickRunState.Running,
+                if (fromSchedule) "定时触发，按运行方式：$runModeLabel" else "正在执行自动点击（$runModeLabel）"
             )
         } else {
-            AutoClickRuntime(
-                state = AutoClickRunState.Failed,
-                message = "无障碍服务不可用或已有任务在运行"
-            )
+            setRuntime(AutoClickRunState.Failed, "无障碍服务不可用或已有任务在运行")
         }
-
         return started
     }
 
@@ -733,24 +540,19 @@ object AutoClickCoordinator {
         }
         val stopped = AutoClickAccessibilityService.stop()
         if (stopped || wasScheduled) {
-            _runtime.value = AutoClickRuntime(
-                state = AutoClickRunState.Idle,
-                message = "自动点击已停止"
-            )
+            setRuntime(AutoClickRunState.Idle, "自动点击已停止")
         }
         return stopped
     }
 
-    fun saveProfile(): Result<Unit> {
-        val context = appContext ?: return Result.failure(IllegalStateException("Coordinator not initialized"))
+    fun saveProfile(): Result<Unit> = withAppContext { context ->
         val snapshot = _profile.value
-        val profiles = AutoClickRepository.listProfiles(context)
         val normalized = if (snapshot.name.isBlank()) {
-            snapshot.copy(name = nextAutoProfileName(profiles))
+            snapshot.copy(name = nextAutoProfileName(context))
         } else {
             snapshot
         }
-        return runCatching {
+        runCatching {
             persistProfileToStorage(context, normalized, makeActive = true)
             _profile.value = normalized
             refreshProfiles()
@@ -758,12 +560,8 @@ object AutoClickCoordinator {
     }
 
     fun reportExecutionState(state: AutoClickRunState, message: String? = null) {
-        val runtime = AutoClickRuntime(
-            state = state,
-            message = message,
-            scheduledAtMillis = if (state == AutoClickRunState.Scheduled) _profile.value.startAtMillis else null
-        )
-        _runtime.value = runtime
+        val scheduledAt = if (state == AutoClickRunState.Scheduled) _profile.value.startAtMillis else null
+        setRuntime(state, message, scheduledAt)
     }
 
     fun updateOverlayCoordinateOffset(offsetX: Int, offsetY: Int) {
@@ -783,7 +581,7 @@ object AutoClickCoordinator {
         val pendingStartAt = _profile.value.startAtMillis
         if (pendingStartAt == null) {
             if (_runtime.value.state == AutoClickRunState.Scheduled) {
-                _runtime.value = AutoClickRuntime(state = AutoClickRunState.Idle, message = "配置已加载")
+                setRuntime(AutoClickRunState.Idle, "配置已加载")
             }
             return
         }
@@ -791,21 +589,13 @@ object AutoClickCoordinator {
         if (pendingStartAt > currentAlignedNowMillis()) {
             armSchedule(pendingStartAt)
         } else {
-            _runtime.value = AutoClickRuntime(
-                state = AutoClickRunState.Failed,
-                message = "当前配置中的定时已过期，请重新设置",
-                scheduledAtMillis = pendingStartAt
-            )
+            setRuntime(AutoClickRunState.Failed, "当前配置中的定时已过期，请重新设置", pendingStartAt)
         }
     }
 
     private fun armSchedule(startAtMillis: Long) {
         cancelSchedule()
-        _runtime.value = AutoClickRuntime(
-            state = AutoClickRunState.Scheduled,
-            message = "已定时，等待开始",
-            scheduledAtMillis = startAtMillis
-        )
+        setRuntime(AutoClickRunState.Scheduled, "已定时，等待开始", startAtMillis)
 
         scheduleJob = scope.launch {
             val timeSyncGate = ScheduleTimeSyncGate()
@@ -825,7 +615,7 @@ object AutoClickCoordinator {
     }
 
     private fun refreshTimeSyncServerFromProfile() {
-        val server = _profile.value.ntpServerHost.ifBlank { DEFAULT_NTP_SERVER_HOST }
+        val server = currentNtpServer()
         _timeSync.update {
             if (it.serverHost == server) it else TimeSyncState(serverHost = server)
         }
@@ -857,10 +647,16 @@ object AutoClickCoordinator {
         }
     }
 
+    /** 仅在内存配置与上次落盘内容不同时写入，避免每秒重写配置文件。 */
     private fun autoSaveCurrentProfile() {
         val context = appContext ?: return
         runCatching {
-            persistProfileToStorage(context, _profile.value, makeActive = true)
+            synchronized(saveLock) {
+                val snapshot = _profile.value
+                if (snapshot != lastPersistedProfile) {
+                    persistProfileToStorage(context, snapshot, makeActive = true)
+                }
+            }
         }
     }
 
@@ -871,22 +667,47 @@ object AutoClickCoordinator {
     ) {
         synchronized(saveLock) {
             AutoClickRepository.saveProfile(context, profile, makeActive)
+            if (makeActive) lastPersistedProfile = profile
         }
     }
 
-    private fun deleteProfileFromStorage(context: Context, profileId: String): Boolean {
-        return synchronized(saveLock) {
-            AutoClickRepository.deleteProfile(context, profileId)
-        }
+    /** 新配置写盘、设为活动配置并切换到内存。 */
+    private fun activateNewProfile(context: Context, profile: AutoClickProfile, message: String): AutoClickProfile {
+        persistProfileToStorage(context, profile, makeActive = true)
+        _profile.value = profile
+        refreshProfiles()
+        refreshTimeSyncServerFromProfile()
+        setRuntime(AutoClickRunState.Idle, message)
+        return profile
     }
 
-    private fun nextDefaultProfileName(profiles: List<AutoClickProfile>): String {
-        return nextAutoProfileName(profiles)
+    /** 复制配置为新 id；导入、复制、另存均不继承待执行的定时。 */
+    private fun forkProfile(source: AutoClickProfile, name: String): AutoClickProfile {
+        val now = System.currentTimeMillis()
+        return source.copy(
+            id = generateProfileId(now),
+            name = name,
+            startAtMillis = null,
+            scheduleRuleHms = null,
+            updatedAt = now
+        )
     }
 
-    private fun nextAutoProfileName(profiles: List<AutoClickProfile>): String {
-        return "$AUTO_NAME_PREFIX${profiles.size + 1}"
+    private inline fun <T> withAppContext(block: (Context) -> Result<T>): Result<T> {
+        val context = appContext ?: return Result.failure(IllegalStateException("Coordinator not initialized"))
+        return block(context)
     }
+
+    private fun setRuntime(state: AutoClickRunState, message: String?, scheduledAtMillis: Long? = null) {
+        _runtime.value = AutoClickRuntime(state = state, message = message, scheduledAtMillis = scheduledAtMillis)
+    }
+
+    private fun currentNtpServer(): String = _profile.value.ntpServerHost.ifBlank { DEFAULT_NTP_SERVER_HOST }
+
+    private fun nextAutoProfileName(context: Context): String =
+        nextAutoProfileName(AutoClickRepository.listProfiles(context).size)
+
+    private fun nextAutoProfileName(existingCount: Int): String = "$AUTO_NAME_PREFIX${existingCount + 1}"
 
     private fun generateProfileId(timestampMillis: Long): String {
         return "profile_${timestampMillis}_${(1000..9999).random()}"
@@ -894,105 +715,19 @@ object AutoClickCoordinator {
 
     private fun updateProfile(transform: (AutoClickProfile) -> AutoClickProfile) {
         _profile.update { current ->
-            val updated = transform(current)
-            updated.copy(
-                cycleCount = updated.cycleCount.coerceAtLeast(1),
-                loopIntervalDelayMs = updated.loopIntervalDelayMs.coerceAtLeast(0L),
-                clickRandomOffsetPx = updated.clickRandomOffsetPx.coerceAtLeast(0),
-                randomDelayMs = updated.randomDelayMs.coerceAtLeast(0L),
-                ntpServerHost = updated.ntpServerHost.ifBlank { DEFAULT_NTP_SERVER_HOST },
-                scheduleAdvanceMs = updated.scheduleAdvanceMs.coerceAtLeast(0L),
-                scheduleRuleHms = normalizeScheduleRuleHms(updated.scheduleRuleHms),
-                points = updated.points.map { point ->
-                    val normalizedType = point.actionType
-                    point.copy(
-                        actionType = normalizedType,
-                        endX = when (normalizedType) {
-                            AutoClickActionType.Click -> null
-                            AutoClickActionType.Swipe -> (point.endX ?: (point.x + 200)).coerceAtLeast(0)
-                            AutoClickActionType.Home -> null
-                            AutoClickActionType.Back -> null
-                            AutoClickActionType.Recents -> null
-                            AutoClickActionType.TextClick -> null
-                        },
-                        endY = when (normalizedType) {
-                            AutoClickActionType.Click -> null
-                            AutoClickActionType.Swipe -> (point.endY ?: point.y).coerceAtLeast(0)
-                            AutoClickActionType.Home -> null
-                            AutoClickActionType.Back -> null
-                            AutoClickActionType.Recents -> null
-                            AutoClickActionType.TextClick -> null
-                        },
-                        delayMs = point.delayMs.coerceAtLeast(0L),
-                        touchDurationMs = point.touchDurationMs.coerceAtLeast(1L),
-                        repeatCount = point.repeatCount.coerceAtLeast(1),
-                        textFindRetryCount = point.textFindRetryCount.coerceAtLeast(0),
-                        textFindRetryDelayMs = point.textFindRetryDelayMs.coerceAtLeast(0L)
-                    )
-                },
-                updatedAt = System.currentTimeMillis()
-            )
+            transform(current).normalized().copy(updatedAt = System.currentTimeMillis())
         }
     }
 
-    private fun createPoint(
-        current: AutoClickProfile,
-        actionType: AutoClickActionType,
-    ): AutoClickPoint {
-        val nextId = (current.points.maxOfOrNull { it.id } ?: 0) + 1
-        val base = 240 + current.points.size * 120
-        val boundedBase = base.coerceAtLeast(0)
-        return when (actionType) {
-            AutoClickActionType.Click -> AutoClickPoint(
-                id = nextId,
-                x = boundedBase,
-                y = boundedBase,
-                actionType = AutoClickActionType.Click
-            )
-
-            AutoClickActionType.Swipe -> AutoClickPoint(
-                id = nextId,
-                x = boundedBase,
-                y = boundedBase,
-                actionType = AutoClickActionType.Swipe,
-                endX = boundedBase + 200,
-                endY = boundedBase
-            )
-
-            AutoClickActionType.Home -> AutoClickPoint(
-                id = nextId,
-                x = 0,
-                y = 0,
-                actionType = AutoClickActionType.Home
-            )
-
-            AutoClickActionType.Back -> AutoClickPoint(
-                id = nextId,
-                x = 0,
-                y = 0,
-                actionType = AutoClickActionType.Back
-            )
-
-            AutoClickActionType.Recents -> AutoClickPoint(
-                id = nextId,
-                x = 0,
-                y = 0,
-                actionType = AutoClickActionType.Recents
-            )
-
-            AutoClickActionType.TextClick -> AutoClickPoint(
-                id = nextId,
-                x = 0,
-                y = 0,
-                actionType = AutoClickActionType.TextClick
-            )
+    /** 以当前最大 id + 1 生成并追加一个动作。 */
+    private fun appendPoint(factory: (nextId: Int) -> AutoClickPoint): AutoClickPoint {
+        var created: AutoClickPoint? = null
+        updateProfile { current ->
+            val point = factory((current.points.maxOfOrNull { it.id } ?: 0) + 1)
+            created = point
+            current.copy(points = current.points + point)
         }
-    }
-
-    private fun normalizeScheduleRuleHms(raw: String?): String? {
-        val value = raw?.trim().orEmpty()
-        if (value.isEmpty()) return null
-        return if (Regex("""^\d{2}:\d{2}:\d{2}$""").matches(value)) value else null
+        return checkNotNull(created)
     }
 
     private fun formatHms(hour: Int, minute: Int, second: Int): String {

@@ -1,6 +1,6 @@
 # LittleClicker 模块说明
 
-最后更新：2026-10-18
+最后更新：2026-12-16
 
 ## 1. 构建模块（Gradle）
 - 作用：管理 Android App 编译、依赖与 Compose 构建能力。
@@ -66,7 +66,7 @@
     - 设定时间规则展示与过期提示
   - 运行项：开启悬浮窗、立即开始、暂停/继续、停止、保存配置。
   - 悬浮窗启动闸门：动作悬浮窗与定时悬浮窗启动前统一检查 `悬浮窗/无障碍/电池优化` 三项权限，缺失时自动跳转对应设置页并提示，阻止启动。
-  - 动作列表：支持 `点击/滑动/Home/Back/多任务` 添加、编辑、删除与上下调整顺序；编辑弹窗调用现有 `updatePointConfig` 更新逻辑，删除调用 `removePoint`，顺序调整调用 `movePointOrder` 并立即自动保存。
+  - 动作列表：支持 `点击/滑动/Home/Back/多任务` 添加、编辑、删除与上下调整顺序；编辑弹窗与动作悬浮窗共用 `ui/ActionDialogs.kt`，通过 `AutoClickCoordinator.updatePoint` 更新，删除调用 `removePoint`，顺序调整调用 `movePointOrder` 并立即自动保存。
   - 软件提示：由 `HitokotoClient` 在 IO 协程异步请求 `https://international.v1.hitokoto.cn/`，按 `hitokoto---from` 展示；加载和失败状态有独立文案，刷新失败保留当前已获取句子。
   - 页面底部“全局配置”：Miuix `SuperSwitch` 控制“重启后清除定时点击设置”，应用进程重启时生效，页面重建不会清除定时。
 

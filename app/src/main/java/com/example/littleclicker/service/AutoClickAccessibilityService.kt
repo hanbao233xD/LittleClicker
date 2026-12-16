@@ -22,6 +22,8 @@ import com.example.littleclicker.autoclick.AutoClickPoint
 import com.example.littleclicker.autoclick.AutoClickProfile
 import com.example.littleclicker.autoclick.AutoClickRunMode
 import com.example.littleclicker.autoclick.AutoClickRunState
+import com.example.littleclicker.autoclick.resolvedEndX
+import com.example.littleclicker.autoclick.resolvedEndY
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -199,33 +201,21 @@ class AutoClickAccessibilityService : AccessibilityService() {
             throw IllegalStateException("没有可执行的点击步骤")
         }
 
-        ensureNotCancelled()
-        waitIfPaused()
+        checkpoint()
         delay(START_TRIGGER_DELAY_MS)
-        ensureNotCancelled()
-        waitIfPaused()
+        checkpoint()
 
         when (profile.runMode) {
             AutoClickRunMode.RunOnce -> {
                 repeat(profile.cycleCount.coerceAtLeast(1)) {
-                    ensureNotCancelled()
-                    waitIfPaused()
-                    executePointSequence(
-                        points = profile.points,
-                        clickRandomOffsetPx = profile.clickRandomOffsetPx,
-                        randomDelayMs = profile.randomDelayMs
-                    )
+                    checkpoint()
+                    executePointSequence(profile)
                 }
             }
             AutoClickRunMode.LoopUntilStopped -> {
                 while (currentCoroutineContext().isActive) {
-                    executePointSequence(
-                        points = profile.points,
-                        clickRandomOffsetPx = profile.clickRandomOffsetPx,
-                        randomDelayMs = profile.randomDelayMs
-                    )
-                    ensureNotCancelled()
-                    waitIfPaused()
+                    executePointSequence(profile)
+                    checkpoint()
                     val loopDelayMs = profile.loopIntervalDelayMs.coerceAtLeast(0L)
                     if (loopDelayMs > 0L) {
                         delay(loopDelayMs)
@@ -235,16 +225,12 @@ class AutoClickAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun executePointSequence(
-        points: List<AutoClickPoint>,
-        clickRandomOffsetPx: Int,
-        randomDelayMs: Long,
-    ) {
-        for (point in points) {
-            val safeRepeatCount = point.repeatCount.coerceAtLeast(1)
-            repeat(safeRepeatCount) {
-                ensureNotCancelled()
-                waitIfPaused()
+    private suspend fun executePointSequence(profile: AutoClickProfile) {
+        val clickRandomOffsetPx = profile.clickRandomOffsetPx
+        val randomDelayMs = profile.randomDelayMs
+        for (point in profile.points) {
+            repeat(point.repeatCount.coerceAtLeast(1)) {
+                checkpoint()
 
                 val baseDelayMs = point.delayMs.coerceAtLeast(0L)
                 val actualRandomDelay = if (randomDelayMs > 0L) {
@@ -257,30 +243,19 @@ class AutoClickAccessibilityService : AccessibilityService() {
                     delay(delayMs)
                 }
 
-                ensureNotCancelled()
-                waitIfPaused()
+                checkpoint()
 
                 if (point.actionType == AutoClickActionType.TextClick) {
                     executeTextClickWithRetry(point, clickRandomOffsetPx)
                     return@repeat
                 }
 
-                val dispatchResult = dispatchPoint(
-                    point = point,
-                    clickRandomOffsetPx = clickRandomOffsetPx
-                )
-                when (dispatchResult) {
+                when (dispatchPoint(point, clickRandomOffsetPx)) {
                     GestureDispatchResult.Completed -> Unit
-                    GestureDispatchResult.Cancelled -> {
-                        if (stopRequested || !currentCoroutineContext().isActive) {
-                            throw CancellationException("Gesture cancelled by stop request")
-                        }
-                        return@repeat
-                    }
+                    // 被系统或用户触摸打断的手势跳过即可，继续下一步。
+                    GestureDispatchResult.Cancelled -> throwIfStopRequested()
                     GestureDispatchResult.FailedToStart -> {
-                        if (stopRequested || !currentCoroutineContext().isActive) {
-                            throw CancellationException("Gesture cancelled by stop request")
-                        }
+                        throwIfStopRequested()
                         throw IllegalStateException("动作手势派发失败")
                     }
                 }
@@ -296,16 +271,12 @@ class AutoClickAccessibilityService : AccessibilityService() {
         val retryDelay = point.textFindRetryDelayMs.coerceAtLeast(0L)
 
         repeat(maxRetries) { attempt ->
-            ensureNotCancelled()
-            waitIfPaused()
+            checkpoint()
 
-            val dispatchResult = dispatchPoint(point, clickRandomOffsetPx)
-            when (dispatchResult) {
+            when (dispatchPoint(point, clickRandomOffsetPx)) {
                 GestureDispatchResult.Completed -> return
                 GestureDispatchResult.Cancelled -> {
-                    if (stopRequested || !currentCoroutineContext().isActive) {
-                        throw CancellationException("Gesture cancelled by stop request")
-                    }
+                    throwIfStopRequested()
                     return
                 }
                 GestureDispatchResult.FailedToStart -> {
@@ -341,8 +312,8 @@ class AutoClickAccessibilityService : AccessibilityService() {
             AutoClickActionType.Swipe -> {
                 val startX = AutoClickCoordinator.toScreenCoordinateX(point.x)
                 val startY = AutoClickCoordinator.toScreenCoordinateY(point.y)
-                val endX = AutoClickCoordinator.toScreenCoordinateX(point.endX ?: (point.x + 200))
-                val endY = AutoClickCoordinator.toScreenCoordinateY(point.endY ?: point.y)
+                val endX = AutoClickCoordinator.toScreenCoordinateX(point.resolvedEndX)
+                val endY = AutoClickCoordinator.toScreenCoordinateY(point.resolvedEndY)
                 dispatchSwipe(
                     startX = startX,
                     startY = startY,
@@ -510,6 +481,19 @@ class AutoClickAccessibilityService : AccessibilityService() {
         return boundedX to boundedY
     }
 
+    /** 每个可中断步骤前调用：已取消则抛出，暂停则等待。 */
+    private suspend fun checkpoint() {
+        ensureNotCancelled()
+        waitIfPaused()
+    }
+
+    /** 手势被取消/未派发时，若属于停止请求则转为协程取消。 */
+    private suspend fun throwIfStopRequested() {
+        if (stopRequested || !currentCoroutineContext().isActive) {
+            throw CancellationException("Gesture cancelled by stop request")
+        }
+    }
+
     private suspend fun waitIfPaused() {
         while (paused && currentCoroutineContext().isActive) {
             delay(60L)
@@ -522,44 +506,9 @@ class AutoClickAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun dispatchSingleTap(
-        x: Int,
-        y: Int,
-        durationMs: Long,
-    ): GestureDispatchResult {
-        return suspendCancellableCoroutine { continuation ->
-            val path = Path().apply {
-                moveTo(x.toFloat(), y.toFloat())
-            }
-
-            val stroke = GestureDescription.StrokeDescription(
-                path,
-                0L,
-                durationMs.coerceAtLeast(1L)
-            )
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            val started = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (continuation.isActive) {
-                            continuation.resume(GestureDispatchResult.Completed)
-                        }
-                    }
-
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (continuation.isActive) {
-                            continuation.resume(GestureDispatchResult.Cancelled)
-                        }
-                    }
-                },
-                null
-            )
-
-            if (!started && continuation.isActive) {
-                continuation.resume(GestureDispatchResult.FailedToStart)
-            }
-        }
+    private suspend fun dispatchSingleTap(x: Int, y: Int, durationMs: Long): GestureDispatchResult {
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        return dispatchStroke(path, durationMs)
     }
 
     private suspend fun dispatchSwipe(
@@ -569,40 +518,30 @@ class AutoClickAccessibilityService : AccessibilityService() {
         endY: Int,
         durationMs: Long,
     ): GestureDispatchResult {
-        return suspendCancellableCoroutine { continuation ->
-            val path = Path().apply {
-                moveTo(startX.toFloat(), startY.toFloat())
-                lineTo(endX.toFloat(), endY.toFloat())
-            }
-            val stroke = GestureDescription.StrokeDescription(
-                path,
-                0L,
-                durationMs.coerceAtLeast(1L)
-            )
+        val path = Path().apply {
+            moveTo(startX.toFloat(), startY.toFloat())
+            lineTo(endX.toFloat(), endY.toFloat())
+        }
+        return dispatchStroke(path, durationMs)
+    }
+
+    private suspend fun dispatchStroke(path: Path, durationMs: Long): GestureDispatchResult =
+        suspendCancellableCoroutine { continuation ->
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(1L))
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            val started = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (continuation.isActive) {
-                            continuation.resume(GestureDispatchResult.Completed)
-                        }
-                    }
+            val callback = object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    if (continuation.isActive) continuation.resume(GestureDispatchResult.Completed)
+                }
 
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (continuation.isActive) {
-                            continuation.resume(GestureDispatchResult.Cancelled)
-                        }
-                    }
-                },
-                null
-            )
-
-            if (!started && continuation.isActive) {
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    if (continuation.isActive) continuation.resume(GestureDispatchResult.Cancelled)
+                }
+            }
+            if (!dispatchGesture(gesture, callback, null) && continuation.isActive) {
                 continuation.resume(GestureDispatchResult.FailedToStart)
             }
         }
-    }
 
     private fun addOverlayViewInternal(view: View, params: WindowManager.LayoutParams): Boolean {
         return runCatching {

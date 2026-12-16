@@ -9,13 +9,8 @@ import android.graphics.PixelFormat
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
-import android.text.InputType
 import android.view.Gravity
 import android.view.WindowManager
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -29,25 +24,18 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PlayArrow
@@ -101,8 +89,12 @@ import com.example.littleclicker.autoclick.AutoClickPoint
 import com.example.littleclicker.autoclick.AutoClickRecordingMode
 import com.example.littleclicker.autoclick.AutoClickRunState
 import com.example.littleclicker.autoclick.displayName
+import com.example.littleclicker.autoclick.isExecuting
+import com.example.littleclicker.autoclick.resolvedEndX
+import com.example.littleclicker.autoclick.resolvedEndY
+import com.example.littleclicker.ui.createAddActionDialog
+import com.example.littleclicker.ui.createPointEditDialog
 import com.example.littleclicker.autoclick.usesScreenCoordinates
-import com.example.littleclicker.autoclick.usesTouchDuration
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -182,15 +174,7 @@ class FloatingWindowService : LifecycleService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        panelView?.post {
-            rebuildPointOverlaysFromProfile()
-            updatePanelOffset(panelOffset)
-            panelLayoutParams?.let { params ->
-                panelView?.let { view ->
-                    syncOverlayCoordinateOffset(view, params)
-                }
-            }
-        }
+        panelView?.post { onDisplayChanged() }
     }
 
     private fun showOverlayIfNeeded() {
@@ -218,7 +202,7 @@ class FloatingWindowService : LifecycleService() {
 
         runtimeCollectJob?.cancel()
         runtimeCollectJob = lifecycleScope.launch {
-            AutoClickCoordinator.runtime.collect { runtime ->
+            AutoClickCoordinator.runtime.collect {
                 setPointOverlaysTouchable(shouldPointOverlaysBeTouchableNow())
             }
         }
@@ -230,7 +214,7 @@ class FloatingWindowService : LifecycleService() {
                     recordCapturePassthroughJob?.cancel()
                     recordCapturePassthroughJob = null
                 }
-                val shouldCaptureInput = recording.isRecording && !isRecordCaptureTemporarilyPassthrough()
+                val shouldCaptureInput = recording.isRecording && !shouldIgnoreRecordedInput()
                 setRecordCaptureTouchable(shouldCaptureInput)
                 setPointOverlaysTouchable(shouldPointOverlaysBeTouchableNow())
             }
@@ -240,10 +224,7 @@ class FloatingWindowService : LifecycleService() {
     }
 
     private fun createPanelOverlay() {
-        val view = createComposeView().apply {
-            setContent {
-                val isDarkTheme = isSystemInDarkTheme()
-                MaterialTheme(colorScheme = if (isDarkTheme) darkColorScheme() else lightColorScheme()) {
+        val view = createThemedComposeView { isDarkTheme ->
                     val runtime by AutoClickCoordinator.runtime.collectAsState()
                     val recording by AutoClickCoordinator.recording.collectAsState()
                     val profile by AutoClickCoordinator.profile.collectAsState()
@@ -266,34 +247,19 @@ class FloatingWindowService : LifecycleService() {
                         },
                         onToggleRun = {
                             if (recording.isRecording) {
-                                Toast.makeText(
-                                    this@FloatingWindowService,
-                                    "录制中禁止执行脚本",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                toast("录制中禁止执行脚本")
                                 return@FloatingPanel
                             }
-                            val changed = when (runtime.state) {
-                                AutoClickRunState.Running, AutoClickRunState.Paused -> AutoClickCoordinator.stop()
-                                else -> AutoClickCoordinator.startNow()
+                            val changed = if (runtime.state.isExecuting) {
+                                AutoClickCoordinator.stop()
+                            } else {
+                                AutoClickCoordinator.startNow()
                             }
-                            if (!changed) {
-                                Toast.makeText(
-                                    this@FloatingWindowService,
-                                    "操作失败，请先检查无障碍服务",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
+                            if (!changed) toast("操作失败，请先检查无障碍服务")
                         },
                         onToggleRecord = {
-                            if (!recording.isRecording &&
-                                (runtime.state == AutoClickRunState.Running || runtime.state == AutoClickRunState.Paused)
-                            ) {
-                                Toast.makeText(
-                                    this@FloatingWindowService,
-                                    "执行中禁止启动录制",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                            if (!recording.isRecording && runtime.state.isExecuting) {
+                                toast("执行中禁止启动录制")
                                 return@FloatingPanel
                             }
                             val changed = if (recording.isRecording) {
@@ -301,21 +267,17 @@ class FloatingWindowService : LifecycleService() {
                             } else {
                                 AutoClickCoordinator.startRecording()
                             }
-                            if (!changed) {
-                                Toast.makeText(this@FloatingWindowService, "当前状态无法切换录制", Toast.LENGTH_SHORT).show()
-                            }
+                            if (!changed) toast("当前状态无法切换录制")
                         },
                         onAddAction = {
-                            showAddActionDialog()
+                            showAsOverlay(createAddActionDialog(this@FloatingWindowService))
                         },
                         onDeleteLatest = {
                             val removed = AutoClickCoordinator.removeLatestPoint()
-                            val tip = if (removed == null) {
-                                "没有可删除的动作"
-                            } else {
-                                "已删除最新动作：${removed.actionType.displayName}"
-                            }
-                            Toast.makeText(this@FloatingWindowService, tip, Toast.LENGTH_SHORT).show()
+                            toast(
+                                if (removed == null) "没有可删除的动作"
+                                else "已删除最新动作：${removed.actionType.displayName}"
+                            )
                         },
                         onToggleLayoutLock = {
                             val nextLocked = !profile.layoutLocked
@@ -332,30 +294,16 @@ class FloatingWindowService : LifecycleService() {
                                 val stateText = if (nextLocked) "锁定" else "解锁"
                                 "布局已$stateText，但保存失败：${saveResult.exceptionOrNull()?.message ?: "未知错误"}"
                             }
-                            Toast.makeText(this@FloatingWindowService, tip, Toast.LENGTH_SHORT).show()
-                        },
-                        onEditPoint = { point ->
-                            showPointEditDialog(point)
-                        },
-                        onDeletePoint = { point ->
-                            AutoClickCoordinator.removePoint(point.id)
-                            Toast.makeText(this@FloatingWindowService, "已删除动作 #${point.id}", Toast.LENGTH_SHORT).show()
+                            toast(tip)
                         },
                         onClosePanel = {
                             val saved = persistProfileBeforeClose(showFailureToast = true)
-                            val tip = if (saved) {
-                                "动作悬浮窗已关闭"
-                            } else {
-                                "动作悬浮窗已关闭（本次保存失败）"
-                            }
-                            Toast.makeText(this@FloatingWindowService, tip, Toast.LENGTH_SHORT).show()
+                            toast(if (saved) "动作悬浮窗已关闭" else "动作悬浮窗已关闭（本次保存失败）")
                             stopSelf()
                         },
                         isDarkTheme = isDarkTheme,
                         scaleFactor = FLOATING_PANEL_SCALE_FACTOR
                     )
-                }
-            }
         }
 
         val params = createLayoutParams(
@@ -386,10 +334,7 @@ class FloatingWindowService : LifecycleService() {
             }
             val pointCenter = IntOffset(point.x, point.y)
             if (point.actionType == AutoClickActionType.Swipe) {
-                val pointEnd = IntOffset(
-                    x = point.endX ?: (point.x + 200),
-                    y = point.endY ?: point.y
-                )
+                val pointEnd = IntOffset(point.resolvedEndX, point.resolvedEndY)
                 if (!isPointCenterVisibleOnScreen(pointCenter) || !isPointCenterVisibleOnScreen(pointEnd)) {
                     removePointOverlayGroup(pointViews.remove(point.id))
                     return@forEach
@@ -406,12 +351,19 @@ class FloatingWindowService : LifecycleService() {
     }
 
     private fun rebuildPointOverlaysFromProfile() {
-        pointViews.values.forEach { group ->
-            removePointOverlayGroup(group)
-        }
+        pointViews.values.forEach(::removePointOverlayGroup)
         pointViews.clear()
         syncPointOverlays(AutoClickCoordinator.profile.value.points)
         setPointOverlaysTouchable(shouldPointOverlaysBeTouchableNow())
+    }
+
+    /** 旋转或分辨率变化后重建点位并重新约束面板位置。 */
+    private fun onDisplayChanged() {
+        rebuildPointOverlaysFromProfile()
+        updatePanelOffset(panelOffset)
+        val view = panelView ?: return
+        val params = panelLayoutParams ?: return
+        syncOverlayCoordinateOffset(view, params)
     }
 
     private fun startDisplayMonitor() {
@@ -423,13 +375,7 @@ class FloatingWindowService : LifecycleService() {
                 val currentSignature = currentDisplaySignature()
                 if (currentSignature == lastSignature) continue
                 lastSignature = currentSignature
-                rebuildPointOverlaysFromProfile()
-                updatePanelOffset(panelOffset)
-                panelLayoutParams?.let { params ->
-                    panelView?.let { view ->
-                        syncOverlayCoordinateOffset(view, params)
-                    }
-                }
+                onDisplayChanged()
             }
         }
     }
@@ -441,13 +387,7 @@ class FloatingWindowService : LifecycleService() {
             pointViews[pointId] = createClickPointOverlay(pointId, center)
             return
         }
-        updateOverlayWindow(
-            overlay = existing.bubble,
-            x = centerToWindowOffset(center).x,
-            y = centerToWindowOffset(center).y,
-            width = bubbleSizePx,
-            height = bubbleSizePx
-        )
+        moveBubble(existing.bubble, center)
     }
 
     private fun syncSwipePointOverlay(pointId: Int, start: IntOffset, end: IntOffset) {
@@ -458,20 +398,8 @@ class FloatingWindowService : LifecycleService() {
             return
         }
 
-        updateOverlayWindow(
-            overlay = existing.startBubble,
-            x = centerToWindowOffset(start).x,
-            y = centerToWindowOffset(start).y,
-            width = bubbleSizePx,
-            height = bubbleSizePx
-        )
-        updateOverlayWindow(
-            overlay = existing.endBubble,
-            x = centerToWindowOffset(end).x,
-            y = centerToWindowOffset(end).y,
-            width = bubbleSizePx,
-            height = bubbleSizePx
-        )
+        moveBubble(existing.startBubble, start)
+        moveBubble(existing.endBubble, end)
 
         val lineSpec = buildSwipeLineSpec(start = start, end = end)
         updateOverlayWindow(
@@ -485,191 +413,35 @@ class FloatingWindowService : LifecycleService() {
     }
 
     private fun createClickPointOverlay(pointId: Int, center: IntOffset): ClickPointOverlayGroup {
-        val view = createComposeView().apply {
-            setContent {
-                val isDarkTheme = isSystemInDarkTheme()
-                MaterialTheme(colorScheme = if (isDarkTheme) darkColorScheme() else lightColorScheme()) {
-                    val profile by AutoClickCoordinator.profile.collectAsState()
-                    val index = profile.points.indexOfFirst { it.id == pointId }
-                    val point = profile.points.firstOrNull { it.id == pointId }
-                    if (point != null && index >= 0) {
-                        TargetBubble(
-                            label = "${index + 1}",
-                            onDrag = { drag ->
-                                if (drag.x != 0 || drag.y != 0) {
-                                    val currentPoint = AutoClickCoordinator.profile.value.points
-                                        .firstOrNull { it.id == pointId }
-                                    if (currentPoint != null) {
-                                        val desired = IntOffset(
-                                            currentPoint.x + drag.x,
-                                            currentPoint.y + drag.y
-                                        )
-                                        val bounded = clampPointCenter(desired)
-                                        AutoClickCoordinator.updatePointConfig(
-                                            pointId = currentPoint.id,
-                                            x = bounded.x,
-                                            y = bounded.y,
-                                            actionType = AutoClickActionType.Click
-                                        )
-                                    }
-                                }
-                            },
-                            onDragEnd = {},
-                            onLongPress = {
-                                showPointEditDialog(point)
-                            },
-                            onRemove = {
-                                AutoClickCoordinator.removePoint(point.id)
-                            },
-                            isDarkTheme = isDarkTheme,
-                            scaleFactor = POINT_BUBBLE_SCALE_FACTOR
-                        )
-                    }
-                }
+        val bubble = createBubbleOverlay(pointId, center, labelSuffix = "", swipeOnly = false) { point, drag ->
+            val bounded = clampPointCenter(IntOffset(point.x + drag.x, point.y + drag.y))
+            AutoClickCoordinator.updatePoint(point.id) {
+                it.copy(x = bounded.x, y = bounded.y, actionType = AutoClickActionType.Click)
             }
         }
-
-        val params = createLayoutParams(
-            width = bubbleSizePx,
-            height = bubbleSizePx
-        ).apply {
-            val windowOffset = centerToWindowOffset(center)
-            x = windowOffset.x
-            y = windowOffset.y
-            applyPointOverlayTouchableFlag(this, shouldPointOverlaysBeTouchableNow())
-        }
-        val overlay = PointOverlay(view = view, layoutParams = params)
-        addManagedOverlayView(view, params)
-        return ClickPointOverlayGroup(bubble = overlay)
+        return ClickPointOverlayGroup(bubble = bubble)
     }
 
     private fun createSwipePointOverlay(pointId: Int, start: IntOffset, end: IntOffset): SwipePointOverlayGroup {
-        val startView = createComposeView().apply {
-            setContent {
-                val isDarkTheme = isSystemInDarkTheme()
-                MaterialTheme(colorScheme = if (isDarkTheme) darkColorScheme() else lightColorScheme()) {
-                    val profile by AutoClickCoordinator.profile.collectAsState()
-                    val index = profile.points.indexOfFirst { it.id == pointId }
-                    val point = profile.points.firstOrNull { it.id == pointId }
-                    if (point != null && index >= 0 && point.actionType == AutoClickActionType.Swipe) {
-                        TargetBubble(
-                            label = "${index + 1}起",
-                            onDrag = { drag ->
-                                if (drag.x == 0 && drag.y == 0) return@TargetBubble
-                                val latest = AutoClickCoordinator.profile.value.points
-                                    .firstOrNull { it.id == pointId } ?: return@TargetBubble
-                                val desired = IntOffset(latest.x + drag.x, latest.y + drag.y)
-                                val bounded = clampPointCenter(desired)
-                                AutoClickCoordinator.updatePointConfig(
-                                    pointId = latest.id,
-                                    x = bounded.x,
-                                    y = bounded.y,
-                                    actionType = AutoClickActionType.Swipe
-                                )
-                            },
-                            onDragEnd = {},
-                            onLongPress = {
-                                showPointEditDialog(point)
-                            },
-                            onRemove = {
-                                AutoClickCoordinator.removePoint(point.id)
-                            },
-                            isDarkTheme = isDarkTheme,
-                            scaleFactor = POINT_BUBBLE_SCALE_FACTOR
-                        )
-                    }
-                }
-            }
-        }
-
-        val startParams = createLayoutParams(
-            width = bubbleSizePx,
-            height = bubbleSizePx
-        ).apply {
-            val windowOffset = centerToWindowOffset(start)
-            x = windowOffset.x
-            y = windowOffset.y
-            applyPointOverlayTouchableFlag(this, shouldPointOverlaysBeTouchableNow())
-        }
-        addManagedOverlayView(startView, startParams)
-        val startOverlay = PointOverlay(view = startView, layoutParams = startParams)
-
-        val endView = createComposeView().apply {
-            setContent {
-                val isDarkTheme = isSystemInDarkTheme()
-                MaterialTheme(colorScheme = if (isDarkTheme) darkColorScheme() else lightColorScheme()) {
-                    val profile by AutoClickCoordinator.profile.collectAsState()
-                    val index = profile.points.indexOfFirst { it.id == pointId }
-                    val point = profile.points.firstOrNull { it.id == pointId }
-                    if (point != null && index >= 0 && point.actionType == AutoClickActionType.Swipe) {
-                        TargetBubble(
-                            label = "${index + 1}终",
-                            onDrag = { drag ->
-                                if (drag.x == 0 && drag.y == 0) return@TargetBubble
-                                val latest = AutoClickCoordinator.profile.value.points
-                                    .firstOrNull { it.id == pointId } ?: return@TargetBubble
-                                val currentEnd = IntOffset(
-                                    latest.endX ?: (latest.x + 200),
-                                    latest.endY ?: latest.y
-                                )
-                                val desired = IntOffset(currentEnd.x + drag.x, currentEnd.y + drag.y)
-                                val bounded = clampPointCenter(desired)
-                                AutoClickCoordinator.updatePointConfig(
-                                    pointId = latest.id,
-                                    actionType = AutoClickActionType.Swipe,
-                                    endX = bounded.x,
-                                    endY = bounded.y
-                                )
-                            },
-                            onDragEnd = {},
-                            onLongPress = {
-                                showPointEditDialog(point)
-                            },
-                            onRemove = {
-                                AutoClickCoordinator.removePoint(point.id)
-                            },
-                            isDarkTheme = isDarkTheme,
-                            scaleFactor = POINT_BUBBLE_SCALE_FACTOR
-                        )
-                    }
-                }
-            }
-        }
-
-        val endParams = createLayoutParams(
-            width = bubbleSizePx,
-            height = bubbleSizePx
-        ).apply {
-            val windowOffset = centerToWindowOffset(end)
-            x = windowOffset.x
-            y = windowOffset.y
-            applyPointOverlayTouchableFlag(this, shouldPointOverlaysBeTouchableNow())
-        }
-        addManagedOverlayView(endView, endParams)
-        val endOverlay = PointOverlay(view = endView, layoutParams = endParams)
-
+        // 先添加连线，后添加两端气泡，保证气泡位于连线上方。
         val lineSpec = buildSwipeLineSpec(start = start, end = end)
         val lineView = createComposeView()
         bindSwipeLineContent(lineView, lineSpec)
-        val lineParams = createLayoutParams(
-            width = lineSpec.width,
-            height = lineSpec.height
-        ).apply {
+        val lineParams = createLayoutParams(width = lineSpec.width, height = lineSpec.height).apply {
             x = lineSpec.x
             y = lineSpec.y
             flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
         addManagedOverlayView(lineView, lineParams)
-        val lineOverlay = PointOverlay(
-            view = lineView,
-            layoutParams = lineParams,
-            alwaysNotTouchable = true
-        )
-        runCatching {
-            removeManagedOverlayView(startView)
-            removeManagedOverlayView(endView)
-            addManagedOverlayView(startView, startParams)
-            addManagedOverlayView(endView, endParams)
+        val lineOverlay = PointOverlay(view = lineView, layoutParams = lineParams, alwaysNotTouchable = true)
+
+        val startOverlay = createBubbleOverlay(pointId, start, labelSuffix = "起", swipeOnly = true) { point, drag ->
+            val bounded = clampPointCenter(IntOffset(point.x + drag.x, point.y + drag.y))
+            AutoClickCoordinator.updatePoint(point.id) { it.copy(x = bounded.x, y = bounded.y) }
+        }
+        val endOverlay = createBubbleOverlay(pointId, end, labelSuffix = "终", swipeOnly = true) { point, drag ->
+            val bounded = clampPointCenter(IntOffset(point.resolvedEndX + drag.x, point.resolvedEndY + drag.y))
+            AutoClickCoordinator.updatePoint(point.id) { it.copy(endX = bounded.x, endY = bounded.y) }
         }
 
         return SwipePointOverlayGroup(
@@ -677,6 +449,51 @@ class FloatingWindowService : LifecycleService() {
             endBubble = endOverlay,
             line = lineOverlay
         )
+    }
+
+    /**
+     * 创建一个可拖动、长按编辑的点位气泡。
+     * [onDrag] 收到的是拖动时刻的最新动作，避免使用组合时捕获的旧坐标。
+     */
+    private fun createBubbleOverlay(
+        pointId: Int,
+        center: IntOffset,
+        labelSuffix: String,
+        swipeOnly: Boolean,
+        onDrag: (AutoClickPoint, IntOffset) -> Unit,
+    ): PointOverlay {
+        val view = createThemedComposeView { isDarkTheme ->
+            val profile by AutoClickCoordinator.profile.collectAsState()
+            val index = profile.points.indexOfFirst { it.id == pointId }
+            val point = profile.points.getOrNull(index)
+            if (point != null && (!swipeOnly || point.actionType == AutoClickActionType.Swipe)) {
+                TargetBubble(
+                    label = "${index + 1}$labelSuffix",
+                    onDrag = { drag ->
+                        if (drag == IntOffset.Zero) return@TargetBubble
+                        val latest = AutoClickCoordinator.profile.value.points
+                            .firstOrNull { it.id == pointId } ?: return@TargetBubble
+                        onDrag(latest, drag)
+                    },
+                    onLongPress = { showPointEditDialog(point) },
+                    isDarkTheme = isDarkTheme,
+                    scaleFactor = POINT_BUBBLE_SCALE_FACTOR
+                )
+            }
+        }
+        val windowOffset = centerToWindowOffset(center)
+        val params = createLayoutParams(width = bubbleSizePx, height = bubbleSizePx).apply {
+            x = windowOffset.x
+            y = windowOffset.y
+            setTouchable(shouldPointOverlaysBeTouchableNow())
+        }
+        addManagedOverlayView(view, params)
+        return PointOverlay(view = view, layoutParams = params)
+    }
+
+    private fun moveBubble(overlay: PointOverlay, center: IntOffset) {
+        val windowOffset = centerToWindowOffset(center)
+        updateOverlayWindow(overlay, windowOffset.x, windowOffset.y, bubbleSizePx, bubbleSizePx)
     }
 
     private fun updateOverlayWindow(
@@ -810,268 +627,37 @@ class FloatingWindowService : LifecycleService() {
 
     private fun showPointEditDialog(point: AutoClickPoint) {
         pointEditDialog?.dismiss()
-
-        val latestPoint = AutoClickCoordinator.profile.value.points
-            .firstOrNull { it.id == point.id }
-            ?: point
-
-        val xInput = createNumberInput(latestPoint.x)
-        val yInput = createNumberInput(latestPoint.y)
-        val endXInput = createNumberInput(latestPoint.endX ?: latestPoint.x + 200)
-        val endYInput = createNumberInput(latestPoint.endY ?: latestPoint.y)
-        val delayInput = createNumberInput(latestPoint.delayMs.toInt())
-        val touchInput = createNumberInput(latestPoint.touchDurationMs.toInt())
-        val repeatInput = createNumberInput(latestPoint.repeatCount)
-        val isSwipeAction = latestPoint.actionType == AutoClickActionType.Swipe
-        val isTextClickAction = latestPoint.actionType == AutoClickActionType.TextClick
-        val usesScreenCoordinates = latestPoint.actionType.usesScreenCoordinates
-        val usesTouchDuration = latestPoint.actionType.usesTouchDuration
-
-        val targetTextInput = EditText(this).apply {
-            setText(latestPoint.targetText)
-            hint = "输入要识别的文字"
-        }
-        val retryCountInput = createNumberInput(latestPoint.textFindRetryCount)
-        val retryDelayInput = createNumberInput(latestPoint.textFindRetryDelayMs.toInt())
-        val continuousRetryCheckBox = CheckBox(this).apply {
-            text = "持续重试（找到并点击后才执行下一步）"
-            isChecked = latestPoint.continuousRetry
-            setOnCheckedChangeListener { _, checked ->
-                retryCountInput.isEnabled = !checked
-                retryDelayInput.isEnabled = !checked
-            }
-        }
-        if (latestPoint.continuousRetry) {
-            retryCountInput.isEnabled = false
-            retryDelayInput.isEnabled = false
-        }
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 30, 40, 10)
-            addView(buildField("动作类型", createReadOnlyInput(latestPoint.actionType.displayName)))
-            if (isTextClickAction) {
-                addView(buildField("目标文字", targetTextInput))
-            }
-            if (usesScreenCoordinates) {
-                addView(buildField("X 中心坐标", xInput))
-                addView(buildField("Y 中心坐标", yInput))
-            }
-            if (isSwipeAction) {
-                addView(buildField("滑动结束X", endXInput))
-                addView(buildField("滑动结束Y", endYInput))
-            }
-            addView(buildField("点击延迟(ms)", delayInput))
-            if (usesTouchDuration || isTextClickAction) {
-                addView(buildField("触摸时长(ms)", touchInput))
-            }
-            addView(buildField("重复次数", repeatInput))
-            if (isTextClickAction) {
-                addView(buildField("重试次数", retryCountInput))
-                addView(buildField("重试延迟(ms)", retryDelayInput))
-                addView(continuousRetryCheckBox)
-            }
-        }
-        val scrollContainer = ScrollView(this).apply {
-            isFillViewport = true
-            addView(container)
-        }
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("编辑动作 #${point.id}")
-            .setView(scrollContainer)
-            .setNegativeButton("取消", null)
-            .setNeutralButton("删除动作", null)
-            .setPositiveButton("保存") { _, _ ->
-                val currentPoint = AutoClickCoordinator.profile.value.points
-                    .firstOrNull { it.id == point.id }
-                    ?: point
-                val actionType = currentPoint.actionType
-                val x = if (actionType.usesScreenCoordinates) {
-                    xInput.text.toString().toIntOrNull() ?: currentPoint.x
-                } else {
-                    currentPoint.x
-                }
-                val y = if (actionType.usesScreenCoordinates) {
-                    yInput.text.toString().toIntOrNull() ?: currentPoint.y
-                } else {
-                    currentPoint.y
-                }
-                val endX = if (actionType == AutoClickActionType.Swipe) endXInput.text.toString().toIntOrNull() else null
-                val endY = if (actionType == AutoClickActionType.Swipe) endYInput.text.toString().toIntOrNull() else null
-                val delayMs = xInputToLong(delayInput, currentPoint.delayMs, min = 0L)
-                val touchMs = if (actionType.usesTouchDuration || actionType == AutoClickActionType.TextClick) {
-                    xInputToLong(touchInput, currentPoint.touchDurationMs, min = 1L)
-                } else {
-                    currentPoint.touchDurationMs
-                }
-                val repeat = repeatInput.text.toString().toIntOrNull()?.coerceAtLeast(1) ?: currentPoint.repeatCount
-                val resolvedCenter = if (actionType.usesScreenCoordinates) {
-                    IntOffset(x.coerceAtLeast(0), y.coerceAtLeast(0))
-                } else {
-                    IntOffset(currentPoint.x, currentPoint.y)
-                }
-                val resolvedEnd = if (actionType == AutoClickActionType.Swipe) {
-                    IntOffset(
-                        (endX ?: currentPoint.endX ?: (resolvedCenter.x + 200)).coerceAtLeast(0),
-                        (endY ?: currentPoint.endY ?: resolvedCenter.y).coerceAtLeast(0)
-                    )
-                } else {
-                    null
-                }
-
-                AutoClickCoordinator.updatePointConfig(
-                    pointId = point.id,
-                    x = resolvedCenter.x,
-                    y = resolvedCenter.y,
-                    actionType = actionType,
-                    endX = resolvedEnd?.x,
-                    endY = resolvedEnd?.y,
-                    delayMs = delayMs,
-                    touchDurationMs = touchMs,
-                    repeatCount = repeat,
-                    targetText = if (actionType == AutoClickActionType.TextClick) {
-                        targetTextInput.text.toString()
-                    } else {
-                        null
-                    },
-                    textFindRetryCount = if (actionType == AutoClickActionType.TextClick) {
-                        retryCountInput.text.toString().toIntOrNull()?.coerceAtLeast(0) ?: currentPoint.textFindRetryCount
-                    } else {
-                        null
-                    },
-                    textFindRetryDelayMs = if (actionType == AutoClickActionType.TextClick) {
-                        xInputToLong(retryDelayInput, currentPoint.textFindRetryDelayMs, min = 0L)
-                    } else {
-                        null
-                    },
-                    continuousRetry = if (actionType == AutoClickActionType.TextClick) {
-                        continuousRetryCheckBox.isChecked
-                    } else {
-                        null
-                    }
-                )
-                val saveResult = AutoClickCoordinator.saveProfile()
-                val tip = if (saveResult.isSuccess) {
-                    "动作 #${point.id} 已更新并自动保存"
-                } else {
-                    "动作 #${point.id} 已更新，自动保存失败：${saveResult.exceptionOrNull()?.message ?: "未知错误"}"
-                }
-                Toast.makeText(this, tip, Toast.LENGTH_SHORT).show()
-            }
-            .create()
-
-        var pendingDeleteConfirm = false
-
-        lowerOverlaysForPointEditDialog()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            dialog.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
-        } else {
-            @Suppress("DEPRECATION")
-            dialog.window?.setType(WindowManager.LayoutParams.TYPE_PHONE)
-        }
-
-        dialog.setOnShowListener {
-            val deleteButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL) ?: return@setOnShowListener
-            deleteButton.setOnClickListener {
-                if (!pendingDeleteConfirm) {
-                    pendingDeleteConfirm = true
-                    deleteButton.text = "再次点击删除"
-                    Toast.makeText(this, "再次点击删除动作 #${point.id}", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-
-                AutoClickCoordinator.removePoint(point.id)
-                val saveResult = AutoClickCoordinator.saveProfile()
-                val tip = if (saveResult.isSuccess) {
-                    "已删除动作 #${point.id}"
-                } else {
-                    "已删除动作 #${point.id}，自动保存失败：${saveResult.exceptionOrNull()?.message ?: "未知错误"}"
-                }
-                Toast.makeText(this, tip, Toast.LENGTH_SHORT).show()
-                dialog.dismiss()
-            }
-        }
-
+        val dialog = createPointEditDialog(this, point, allowDelete = true)
         dialog.setOnDismissListener {
             if (pointEditDialog === dialog) {
                 pointEditDialog = null
             }
             restoreOverlaysAfterPointEditDialog()
         }
-
+        // 编辑期间隐藏动作悬浮层，避免遮挡弹窗。
+        lowerOverlaysForPointEditDialog()
         pointEditDialog = dialog
-        runCatching { dialog.show() }
-            .onFailure {
-                pointEditDialog = null
-                restoreOverlaysAfterPointEditDialog()
-                Toast.makeText(this, "打开编辑框失败，请重试", Toast.LENGTH_SHORT).show()
-            }
-    }
-
-    private fun xInputToLong(input: EditText, fallback: Long, min: Long): Long {
-        return input.text.toString().toLongOrNull()?.coerceAtLeast(min) ?: fallback
-    }
-
-    private fun buildField(title: String, input: EditText): LinearLayout {
-        val titleView = EditText(this).apply {
-            setText(title)
-            isEnabled = false
-            setTextColor(0xFF455A64.toInt())
-            background = null
-            isFocusable = false
-            isClickable = false
-        }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(titleView)
-            addView(input)
+        if (!showAsOverlay(dialog)) {
+            pointEditDialog = null
+            restoreOverlaysAfterPointEditDialog()
+            toast("打开编辑框失败，请重试")
         }
     }
 
-    private fun createNumberInput(defaultValue: Int): EditText {
-        return EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(defaultValue.toString())
-        }
-    }
-
-    private fun createReadOnlyInput(value: String): EditText {
-        return EditText(this).apply {
-            setText(value)
-            isEnabled = false
-            setTextColor(0xFF455A64.toInt())
-            background = null
-            isFocusable = false
-            isClickable = false
-        }
-    }
-
-    private fun showAddActionDialog() {
-        val labels = arrayOf("点击", "滑动", "Home", "Back", "多任务", "识别文字点击")
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("添加动作")
-            .setItems(labels) { _, which ->
-                val type = when (which) {
-                    1 -> AutoClickActionType.Swipe
-                    2 -> AutoClickActionType.Home
-                    3 -> AutoClickActionType.Back
-                    4 -> AutoClickActionType.Recents
-                    5 -> AutoClickActionType.TextClick
-                    else -> AutoClickActionType.Click
-                }
-                val point = AutoClickCoordinator.addAction(type)
-                Toast.makeText(this, "已添加：${type.displayName} #${point.id}", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("取消", null)
-            .create()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            dialog.window?.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+    /** Service 中弹出的对话框必须使用悬浮窗类型。 */
+    private fun showAsOverlay(dialog: AlertDialog): Boolean {
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
-            dialog.window?.setType(WindowManager.LayoutParams.TYPE_PHONE)
+            WindowManager.LayoutParams.TYPE_PHONE
         }
-        dialog.show()
+        dialog.window?.setType(type)
+        return runCatching { dialog.show() }.isSuccess
+    }
+
+    private fun toast(text: String) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
     }
 
     private fun createRecordCaptureOverlay() {
@@ -1117,58 +703,16 @@ class FloatingWindowService : LifecycleService() {
                                 } else {
                                     AutoClickActionType.Click
                                 }
-                                val replayDuration = when (actionType) {
-                                    AutoClickActionType.Click -> rawDuration.coerceAtLeast(1L)
-                                    AutoClickActionType.Swipe -> rawDuration.coerceAtLeast(1L)
-                                    AutoClickActionType.Home -> rawDuration.coerceAtLeast(1L)
-                                    AutoClickActionType.Back -> rawDuration.coerceAtLeast(1L)
-                                    AutoClickActionType.Recents -> rawDuration.coerceAtLeast(1L)
-                                    AutoClickActionType.TextClick -> rawDuration.coerceAtLeast(1L)
-                                }
                                 val recorded = AutoClickCoordinator.addRecordedAction(
                                     actionType = actionType,
                                     startX = start.x.roundToInt(),
                                     startY = start.y.roundToInt(),
                                     endX = if (actionType == AutoClickActionType.Swipe) last.x.roundToInt() else null,
                                     endY = if (actionType == AutoClickActionType.Swipe) last.y.roundToInt() else null,
-                                    touchDurationMs = replayDuration,
+                                    touchDurationMs = rawDuration,
                                     actionStartAtMillis = downWallClockMillis
                                 )
-                                if (recorded != null) {
-                                    val count = AutoClickCoordinator.recording.value.recordedCount
-                                    Toast.makeText(
-                                        this@FloatingWindowService,
-                                        "已录制 $count.${recorded.actionType.displayName}",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                    if (AutoClickCoordinator.profile.value.recordingMode == AutoClickRecordingMode.RecordAndPassThrough) {
-                                        val replayDelayMs = when (recorded.actionType) {
-                                            AutoClickActionType.Click -> RECORDED_CLICK_REPLAY_DELAY_MS
-                                            AutoClickActionType.Swipe -> RECORDED_SWIPE_REPLAY_DELAY_MS
-                                            AutoClickActionType.Home -> RECORDED_CLICK_REPLAY_DELAY_MS
-                                            AutoClickActionType.Back -> RECORDED_CLICK_REPLAY_DELAY_MS
-                                            AutoClickActionType.Recents -> RECORDED_CLICK_REPLAY_DELAY_MS
-                                            AutoClickActionType.TextClick -> RECORDED_CLICK_REPLAY_DELAY_MS
-                                        }
-                                        val replayed = AutoClickAccessibilityService.replayRecordedAction(
-                                            point = recorded,
-                                            triggerDelayMs = replayDelayMs,
-                                            allowWhenRecording = true
-                                        )
-                                        if (replayed) {
-                                            armRecordReplayPassThroughWindow(
-                                                triggerDelayMs = replayDelayMs,
-                                                touchDurationMs = recorded.touchDurationMs
-                                            )
-                                        } else {
-                                            Toast.makeText(
-                                                this@FloatingWindowService,
-                                                "动作已录制，自动模拟失败（请检查无障碍）",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    }
-                                }
+                                if (recorded != null) onActionRecorded(recorded)
                             }
                         }
                 )
@@ -1188,6 +732,33 @@ class FloatingWindowService : LifecycleService() {
         recordCaptureLayoutParams = params
     }
 
+    /** 录制成功后提示，并在“录制时穿透”模式下把动作回放到底层应用。 */
+    private fun onActionRecorded(recorded: AutoClickPoint) {
+        val count = AutoClickCoordinator.recording.value.recordedCount
+        toast("已录制 $count.${recorded.actionType.displayName}")
+        if (AutoClickCoordinator.profile.value.recordingMode != AutoClickRecordingMode.RecordAndPassThrough) return
+
+        // 滑动回放前多等一会儿，降低悬浮层状态切换导致短滑动回放失败的概率。
+        val replayDelayMs = if (recorded.actionType == AutoClickActionType.Swipe) {
+            RECORDED_SWIPE_REPLAY_DELAY_MS
+        } else {
+            RECORDED_CLICK_REPLAY_DELAY_MS
+        }
+        val replayed = AutoClickAccessibilityService.replayRecordedAction(
+            point = recorded,
+            triggerDelayMs = replayDelayMs,
+            allowWhenRecording = true
+        )
+        if (replayed) {
+            armRecordReplayPassThroughWindow(
+                triggerDelayMs = replayDelayMs,
+                touchDurationMs = recorded.touchDurationMs
+            )
+        } else {
+            toast("动作已录制，自动模拟失败（请检查无障碍）")
+        }
+    }
+
     private fun isSwipeGesture(start: Offset, end: Offset, moved: Boolean, durationMs: Long): Boolean {
         if (!moved) return false
         val dx = (end.x - start.x).toDouble()
@@ -1199,23 +770,10 @@ class FloatingWindowService : LifecycleService() {
     private fun setRecordCaptureTouchable(touchable: Boolean) {
         val view = recordCaptureView ?: return
         val params = recordCaptureLayoutParams ?: return
-        val touchableFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        val hasFlag = (params.flags and touchableFlag) != 0
-        val needFlag = !touchable
-        if (hasFlag == needFlag) return
-        params.flags = if (needFlag) {
-            params.flags or touchableFlag
-        } else {
-            params.flags and touchableFlag.inv()
-        }
-        updateManagedOverlayView(view, params)
+        if (params.setTouchable(touchable)) updateManagedOverlayView(view, params)
     }
 
     private fun shouldIgnoreRecordedInput(): Boolean {
-        return SystemClock.uptimeMillis() <= ignoreRecordInputUntilMillis
-    }
-
-    private fun isRecordCaptureTemporarilyPassthrough(): Boolean {
         return SystemClock.uptimeMillis() <= ignoreRecordInputUntilMillis
     }
 
@@ -1335,6 +893,18 @@ class FloatingWindowService : LifecycleService() {
         }
     }
 
+    /** 跟随系统深浅色的悬浮层内容。 */
+    private fun createThemedComposeView(content: @Composable (isDarkTheme: Boolean) -> Unit): ComposeView {
+        return createComposeView().apply {
+            setContent {
+                val isDarkTheme = isSystemInDarkTheme()
+                MaterialTheme(colorScheme = if (isDarkTheme) darkColorScheme() else lightColorScheme()) {
+                    content(isDarkTheme)
+                }
+            }
+        }
+    }
+
     private fun createComposeView(): ComposeView {
         return ComposeView(this).apply {
             setViewTreeLifecycleOwner(viewTreeSavedStateOwner)
@@ -1363,11 +933,7 @@ class FloatingWindowService : LifecycleService() {
         recordCaptureView = null
         recordCaptureLayoutParams = null
 
-        pointViews.values.forEach { group ->
-            group.overlays().forEach { overlay ->
-                removeManagedOverlayView(overlay.view)
-            }
-        }
+        pointViews.values.forEach(::removePointOverlayGroup)
         pointViews.clear()
         viewHosts.clear()
         ignoreRecordInputUntilMillis = 0L
@@ -1380,39 +946,16 @@ class FloatingWindowService : LifecycleService() {
         val runtimeState = AutoClickCoordinator.runtime.value.state
         val recording = AutoClickCoordinator.recording.value.isRecording
         val layoutLocked = AutoClickCoordinator.profile.value.layoutLocked
-        return !layoutLocked &&
-            !recording &&
-            runtimeState != AutoClickRunState.Running &&
-            runtimeState != AutoClickRunState.Paused
-    }
-
-    private fun applyPointOverlayTouchableFlag(
-        params: WindowManager.LayoutParams,
-        touchable: Boolean,
-    ) {
-        val touchableFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        params.flags = if (touchable) {
-            params.flags and touchableFlag.inv()
-        } else {
-            params.flags or touchableFlag
-        }
+        return !layoutLocked && !recording && !runtimeState.isExecuting
     }
 
     private fun setPointOverlaysTouchable(touchable: Boolean) {
-        val touchableFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         pointViews.values.forEach { group ->
             group.overlays().forEach { overlay ->
-                val params = overlay.layoutParams
-                val hasFlag = (params.flags and touchableFlag) != 0
-                val needFlag = pointEditOverlayLowered || !touchable || overlay.alwaysNotTouchable
-                if (hasFlag == needFlag) return@forEach
-
-                params.flags = if (needFlag) {
-                    params.flags or touchableFlag
-                } else {
-                    params.flags and touchableFlag.inv()
+                val effective = touchable && !pointEditOverlayLowered && !overlay.alwaysNotTouchable
+                if (overlay.layoutParams.setTouchable(effective)) {
+                    updateManagedOverlayView(overlay.view, overlay.layoutParams)
                 }
-                updateManagedOverlayView(overlay.view, params)
             }
         }
     }
@@ -1431,29 +974,15 @@ class FloatingWindowService : LifecycleService() {
         pointEditOverlayLowered = false
         setPanelOverlayAlpha(1f)
         setPointOverlaysAlpha(1f)
-        setPanelOverlayTouchable(shouldPanelOverlayBeTouchableNow())
+        // 面板只在编辑弹窗期间不可触摸；录制/执行中也必须能点“停止”。
+        setPanelOverlayTouchable(true)
         setPointOverlaysTouchable(shouldPointOverlaysBeTouchableNow())
-    }
-
-    private fun shouldPanelOverlayBeTouchableNow(): Boolean {
-        val runtimeState = AutoClickCoordinator.runtime.value.state
-        val recording = AutoClickCoordinator.recording.value.isRecording
-        return !recording && runtimeState != AutoClickRunState.Running && runtimeState != AutoClickRunState.Paused
     }
 
     private fun setPanelOverlayTouchable(touchable: Boolean) {
         val view = panelView ?: return
         val params = panelLayoutParams ?: return
-        val touchableFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        val hasFlag = (params.flags and touchableFlag) != 0
-        val needFlag = !touchable
-        if (hasFlag == needFlag) return
-        params.flags = if (needFlag) {
-            params.flags or touchableFlag
-        } else {
-            params.flags and touchableFlag.inv()
-        }
-        updateManagedOverlayView(view, params)
+        if (params.setTouchable(touchable)) updateManagedOverlayView(view, params)
     }
 
     private fun setPanelOverlayAlpha(alpha: Float) {
@@ -1595,8 +1124,6 @@ private fun FloatingPanel(
     onAddAction: () -> Unit,
     onDeleteLatest: () -> Unit,
     onToggleLayoutLock: () -> Unit,
-    onEditPoint: (AutoClickPoint) -> Unit,
-    onDeletePoint: (AutoClickPoint) -> Unit,
     onClosePanel: () -> Unit,
     isDarkTheme: Boolean,
     scaleFactor: Float,
@@ -1649,19 +1176,13 @@ private fun FloatingPanel(
                 verticalArrangement = Arrangement.spacedBy(sideButtonSpacing),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                val running = runState.isExecuting
                 PanelActionButton(
-                    icon = if (runState == AutoClickRunState.Running || runState == AutoClickRunState.Paused) {
-                        Icons.Filled.Stop
-                    } else {
-                        Icons.Filled.PlayArrow
-                    },
-                    contentDescription = if (runState == AutoClickRunState.Running || runState == AutoClickRunState.Paused) {
-                        "运行中，点击停止"
-                    } else {
-                        "运行"
-                    },
+                    icon = if (running) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                    contentDescription = if (running) "运行中，点击停止" else "运行",
                     onClick = onToggleRun,
-                    triggerOnPressDown = runState == AutoClickRunState.Running || runState == AutoClickRunState.Paused,
+                    // 运行中按下即停止，无需等待抬起。
+                    triggerOnPressDown = running,
                     isDarkTheme = isDarkTheme,
                     scaleFactor = scaleFactor
                 )
@@ -1719,21 +1240,15 @@ private fun FloatingPanel(
 private fun TargetBubble(
     label: String,
     onDrag: (IntOffset) -> Unit,
-    onDragEnd: () -> Unit,
     onLongPress: () -> Unit,
-    onRemove: () -> Unit,
     isDarkTheme: Boolean,
     scaleFactor: Float,
-    showRemove: Boolean = false,
 ) {
     val bubbleFillColor = if (isDarkTheme) Color(0xCC4D84FF) else Color(0xCC1976D2)
     val bubbleBorderColor = if (isDarkTheme) Color(0xFFDDE7FF) else Color.White
-    val removeFillColor = if (isDarkTheme) Color(0xCCE35D5B) else Color(0xCCB00020)
     val containerSize = scaledDp(50.dp, scaleFactor)
     val centerSize = scaledDp(45.dp, scaleFactor)
-    val removeSize = scaledDp(14.dp, scaleFactor)
     val centerBorder = scaledDp(1.dp, scaleFactor).coerceAtLeast(1.dp)
-    val removeBorder = scaledDp(1.dp, scaleFactor).coerceAtLeast(1.dp)
 
     Box(
         modifier = Modifier
@@ -1742,9 +1257,7 @@ private fun TargetBubble(
                 detectTapGestures(onLongPress = { onLongPress() })
             }
             .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragEnd = onDragEnd,
-                ) { change, dragAmount ->
+                detectDragGestures { change, dragAmount ->
                     change.consume()
                     onDrag(IntOffset(dragAmount.x.roundToInt(), dragAmount.y.roundToInt()))
                 }
@@ -1767,95 +1280,6 @@ private fun TargetBubble(
                 textAlign = TextAlign.Center,
                 overflow = TextOverflow.Clip
             )
-        }
-        if (showRemove) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .size(removeSize)
-                    .background(removeFillColor, CircleShape)
-                    .border(removeBorder, bubbleBorderColor, CircleShape)
-                    .clickable(onClick = onRemove),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("x", color = Color.White, fontSize = 10.sp)
-            }
-        }
-    }
-}
-
-@Composable
-private fun ActionItemRow(
-    label: String,
-    actionType: AutoClickActionType,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
-    isDarkTheme: Boolean,
-    scaleFactor: Float,
-) {
-    val rowBgColor = if (isDarkTheme) Color(0xFF242B37) else Color(0xFFF7FAFC)
-    val rowTextColor = if (isDarkTheme) Color(0xFFE6EDF8) else Color(0xFF263238)
-    val iconTintColor = if (isDarkTheme) Color(0xFF9FB2CC) else Color(0xFF455A64)
-    val buttonSize = scaledDp(28.dp, scaleFactor).coerceAtLeast(14.dp)
-    val iconSize = scaledDp(16.dp, scaleFactor).coerceAtLeast(10.dp)
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(rowBgColor, RoundedCornerShape(scaledDp(10.dp, scaleFactor)))
-            .padding(horizontal = scaledDp(8.dp, scaleFactor), vertical = scaledDp(6.dp, scaleFactor)),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(scaledDp(6.dp, scaleFactor))
-        ) {
-            Icon(
-                imageVector = if (actionType == AutoClickActionType.Click) {
-                    Icons.Filled.AddCircleOutline
-                } else {
-                    Icons.Filled.PlayArrow
-                },
-                contentDescription = null,
-                tint = iconTintColor,
-                modifier = Modifier.size(iconSize)
-            )
-            AutoResizeSingleLineText(
-                text = label,
-                modifier = Modifier.fillMaxWidth(),
-                style = MaterialTheme.typography.labelSmall,
-                color = rowTextColor
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(scaledDp(2.dp, scaleFactor))) {
-            Box(
-                modifier = Modifier
-                    .size(buttonSize)
-                    .clickable(onClick = onEdit),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Edit,
-                    contentDescription = "编辑",
-                    tint = if (isDarkTheme) Color(0xFF73B7FF) else Color(0xFF1976D2),
-                    modifier = Modifier.size(iconSize)
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(buttonSize)
-                    .clickable(onClick = onDelete),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Delete,
-                    contentDescription = "删除",
-                    tint = if (isDarkTheme) Color(0xFFFF8A80) else Color(0xFFB00020),
-                    modifier = Modifier.size(iconSize)
-                )
-            }
         }
     }
 }
@@ -1953,6 +1377,15 @@ private fun AutoResizeSingleLineText(
             readyToDraw.value = true
         }
     )
+}
+
+/** 设置是否可触摸，返回值表示 flags 是否发生变化（需要 updateViewLayout）。 */
+private fun WindowManager.LayoutParams.setTouchable(touchable: Boolean): Boolean {
+    val notTouchable = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+    val newFlags = if (touchable) flags and notTouchable.inv() else flags or notTouchable
+    if (newFlags == flags) return false
+    flags = newFlags
+    return true
 }
 
 private fun scaledDp(size: Dp, scaleFactor: Float): Dp {
