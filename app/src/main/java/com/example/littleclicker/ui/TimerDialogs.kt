@@ -1,6 +1,7 @@
 package com.example.littleclicker.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,11 +23,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusTarget
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -36,6 +39,7 @@ import com.example.littleclicker.autoclick.AutoClickCoordinator
 import com.example.littleclicker.autoclick.DEFAULT_NTP_SERVER_HOST
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.NumberPicker
+import top.yukonga.miuix.kmp.basic.NumberPickerDefaults
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
@@ -45,6 +49,9 @@ import java.util.Calendar
 
 /** 提前毫秒最多 8 位（约 27 小时），避免误输超大数值导致计算触发时间时长时间循环。 */
 private const val MAX_ADVANCE_DIGITS = 8
+
+/** 滚轮未选中数字的不透明度；miuix 还会按距离进一步淡化。 */
+private const val UNSELECTED_TIME_ALPHA = 0.3f
 
 /** 选择定时时间；打开时默认当前校准时间的时、分，秒为 0。 */
 @Composable
@@ -200,6 +207,8 @@ private fun TimeWheel(
     modifier: Modifier = Modifier,
     onValueChange: (Int) -> Unit,
 ) {
+    // 选中项用最高对比度并加粗，未选中项明显淡化，拉开层次。
+    val selectedColor = if (isSystemInDarkTheme()) Color.White else Color.Black
     Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(text = unit, color = MiuixTheme.colorScheme.onBackgroundVariant)
         NumberPicker(
@@ -209,6 +218,11 @@ private fun TimeWheel(
             range = range,
             label = { it.toString().padStart(2, '0') },
             wrapAround = true,
+            colors = NumberPickerDefaults.colors(
+                selectedTextColor = selectedColor,
+                unselectedTextColor = selectedColor.copy(alpha = UNSELECTED_TIME_ALPHA),
+            ),
+            textStyle = MiuixTheme.textStyles.title1.copy(fontWeight = FontWeight.Bold),
         )
     }
 }
