@@ -9,6 +9,9 @@
 ## 经验记录
 
 ### 2026-12-25
+- miuix `WindowDialog` 关闭了系统默认的返回关闭：在弹窗内容中使用 `androidx.activity.compose.BackHandler` 即可接入弹窗自身的返回分发器，无需监听根 View 按键。
+- 弹窗内的输入框会自动获得初始焦点，可在主体容器上加 `focusTarget()` 接住；但此时返回键会先被 Compose 用于把焦点移回该容器，需同时用 `onKeyEvent` 拦截返回键并关闭弹窗。新弹窗直接复用 `TimerDialogs.kt` 中的 `AppDialog` / `DialogBody`。
+- 没有真机时，可在仓库外的临时副本里用 Robolectric（`GraphicsMode.NATIVE`）运行真实 Activity 并截图；截图需用硬件路径（`PixelCopy` + `robolectric.pixelCopyRenderMode=hardware`），直接 `View.draw` 到软件画布会漏画半透明图层。
 - `targetSdk` 35 及以上在 Android 15+ 会强制全屏绘制并忽略 `statusBarColor`，但不会自动切换状态栏图标颜色：不处理时默认白色图标，在浅色页面上不可见。每个 Activity 都要调用 `enableEdgeToEdge()`，由它按系统深浅色设置图标颜色。
 - 启动窗口在 `onCreate` 之前显示，颜色只取自主题，`values` 与 `values-night` 需同步设置透明状态栏与 `windowLightStatusBar`，否则启动瞬间会闪色。
 

@@ -1296,4 +1296,19 @@
 - 版本：`versionName` 2.3 → 2.4，`versionCode` 15 → 16。
 - 验证结果：
   - `./gradlew :app:testDebugUnitTest :app:assembleDebug` 通过（26 项单元测试），APK 版本信息为 2.4 (16)。
-  - 提交时尚未完成模拟器或真机上的界面验证。
+  - 提交时尚未完成模拟器或真机上的界面验证；后续已在 Robolectric（Android 14 环境）中确认三个 Activity 的状态栏图标外观随深浅色正确切换。
+
+## 2026-12-25（选择时间与 NTP 配置弹窗改用 miuix）
+- 需求实现：
+  - 首页“选择时间”“配置 NTP 服务器”由系统 `AlertDialog` 改为 miuix `WindowDialog`，跟随应用深浅色。
+  - 时、分、秒使用 miuix `NumberPicker` 循环滚轮，提前毫秒与服务器地址使用 miuix `TextField`。
+- 结构调整：
+  - 新增 `ui/TimerDialogs.kt`，包含 `TimePickerDialog`、`NtpServerDialog` 及共用的 `AppDialog` / `DialogBody`；设置定时的逻辑提取为 `AutoClickScreen` 中的 `scheduleClick`。
+- 行为说明：
+  - 默认值与保存规则不变：时、分取当前校准时间，秒为 0；NTP 地址留空保存时恢复 `ntp.aliyun.com`。
+  - 提前毫秒最多输入 8 位（约 27 小时），避免超大数值使 `scheduleAtHms` 逐日顺延时长时间循环。
+  - 弹窗打开时输入框不会自动获焦；输入框有焦点时返回键可直接关闭弹窗；横屏高度不足时内容可滚动，底部按钮始终可见。
+- 验证结果：
+  - `./gradlew :app:testDebugUnitTest :app:assembleDebug` 通过。
+  - 在仓库外的临时副本中用 Robolectric 运行真实 `MainActivity`，覆盖浅色、深色、横屏共 18 项：拖动滚轮并确认定时、取消、保存与留空恢复、返回键关闭、状态栏图标外观，全部通过；截图确认界面正常。
+  - 未进行真机验证。

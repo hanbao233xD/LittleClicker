@@ -63,6 +63,7 @@
     - 提前执行毫秒配置 `scheduleAdvanceMs`（默认 `0ms`，修改后立即自动保存）
     - 大字实时时钟显示 `HH:mm:ss.S`（1 位小数）
     - NTP 状态展示、NTP 服务器配置入口
+    - 选择时间与 NTP 配置弹窗位于 `ui/TimerDialogs.kt`，使用 miuix `WindowDialog` + `NumberPicker` / `TextField`
     - 定时悬浮窗开关入口（设置时间成功后会自动尝试开启）
     - 设定时间规则展示与过期提示
   - 运行项：开启悬浮窗、立即开始、暂停/继续、停止、保存配置。

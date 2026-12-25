@@ -1,17 +1,11 @@
 package com.example.littleclicker.ui
 
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.Settings
-import android.text.InputType
-import android.widget.EditText
 import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.NumberPicker
-import android.widget.TextView
 import android.widget.Toast
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -53,9 +47,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.clip
@@ -98,7 +94,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Calendar
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
@@ -129,6 +124,8 @@ internal fun AutoClickScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var refreshToken by remember { mutableIntStateOf(0) }
+    var showTimePicker by rememberSaveable { mutableStateOf(false) }
+    var showNtpConfig by rememberSaveable { mutableStateOf(false) }
 
     val profile by AutoClickCoordinator.profile.collectAsState()
     val overlayEnabled by FloatingWindowService.overlayVisible.collectAsState()
@@ -524,49 +521,8 @@ internal fun AutoClickScreen(
                 runtimeLabel = "${runtime.state} ${runtime.message ?: ""}".trim(),
                 timeSync = timeSync,
                 scheduleRuleHms = profile.scheduleRuleHms,
-                onPickTime = {
-                    showHmsPickerDialog(
-                        context = context,
-                        initialMillis = nowAlignedMillis,
-                        initialAdvanceMs = profile.scheduleAdvanceMs,
-                        onSelected = { hour, minute, second, advanceMs ->
-                            if(ensureOverlayStartPermissions(context)){
-                                AutoClickCoordinator.updateScheduleAdvanceMs(advanceMs)
-                                AutoClickCoordinator.saveProfile()
-                                val scheduleResult = AutoClickCoordinator.scheduleAtHms(hour, minute, second)
-                                val hmsLabel = String.format("%02d:%02d:%02d", hour, minute, second)
-                                val baseTip = if (scheduleResult.rolledToNextDay) {
-                                    "设定时间已过期，已自动顺延到明天：$hmsLabel"
-                                } else {
-                                    "定时已设置：$hmsLabel"
-                                }
-
-                                if (!timerOverlayEnabled) {
-                                    TimerFloatingWindowService.start(context)
-                                }
-                                Toast.makeText(context, "${baseTip}，已自动开启悬浮时间", Toast.LENGTH_SHORT).show()
-                            }else{
-                                Toast.makeText(context, "请先授予无障碍权限后再定时", Toast.LENGTH_SHORT).show()
-                                return@showHmsPickerDialog
-                            }
-
-
-
-                        }
-                    )
-                },
-
-                onConfigNtp = {
-                    showNtpServerConfigDialog(
-                        context = context,
-                        initialHost = profile.ntpServerHost,
-                        onSave = { host ->
-                            AutoClickCoordinator.updateNtpServer(host)
-                            Toast.makeText(context, "NTP服务器已更新：$host", Toast.LENGTH_SHORT).show()
-                        }
-                    )
-                },
-
+                onPickTime = { showTimePicker = true },
+                onConfigNtp = { showNtpConfig = true },
                 isDarkTheme = isDarkTheme,
                 cardContainerColor = cardContainerColor
             )
@@ -597,6 +553,52 @@ internal fun AutoClickScreen(
 
         item { Spacer(modifier = Modifier.height(24.dp)) }
     }
+
+    TimePickerDialog(
+        show = showTimePicker,
+        initialAdvanceMs = profile.scheduleAdvanceMs,
+        onDismiss = { showTimePicker = false },
+        onConfirm = { hour, minute, second, advanceMs ->
+            scheduleClick(context, hour, minute, second, advanceMs, timerOverlayEnabled)
+        }
+    )
+    NtpServerDialog(
+        show = showNtpConfig,
+        initialHost = profile.ntpServerHost,
+        onDismiss = { showNtpConfig = false },
+        onSave = { host ->
+            AutoClickCoordinator.updateNtpServer(host)
+            Toast.makeText(context, "NTP服务器已更新：$host", Toast.LENGTH_SHORT).show()
+        }
+    )
+}
+
+/** 设置定时并自动开启定时悬浮窗；缺少权限时仅提示，不设置定时。 */
+private fun scheduleClick(
+    context: Context,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    advanceMs: Long,
+    timerOverlayEnabled: Boolean,
+) {
+    if (!ensureOverlayStartPermissions(context)) {
+        Toast.makeText(context, "请先授予无障碍权限后再定时", Toast.LENGTH_SHORT).show()
+        return
+    }
+    AutoClickCoordinator.updateScheduleAdvanceMs(advanceMs)
+    AutoClickCoordinator.saveProfile()
+    val scheduleResult = AutoClickCoordinator.scheduleAtHms(hour, minute, second)
+    val hmsLabel = String.format("%02d:%02d:%02d", hour, minute, second)
+    val baseTip = if (scheduleResult.rolledToNextDay) {
+        "设定时间已过期，已自动顺延到明天：$hmsLabel"
+    } else {
+        "定时已设置：$hmsLabel"
+    }
+    if (!timerOverlayEnabled) {
+        TimerFloatingWindowService.start(context)
+    }
+    Toast.makeText(context, "${baseTip}，已自动开启悬浮时间", Toast.LENGTH_SHORT).show()
 }
 
 @Composable
@@ -879,109 +881,6 @@ private fun openExternalLink(context: Context, link: String) {
     if (!opened) {
         Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show()
     }
-}
-
-private fun showNtpServerConfigDialog(
-    context: Context,
-    initialHost: String,
-    onSave: (String) -> Unit,
-) {
-    val input = EditText(context).apply {
-        inputType = InputType.TYPE_CLASS_TEXT
-        setText(initialHost)
-        setSelection(text?.length ?: 0)
-        hint = "ntp.aliyun.com"
-    }
-    AlertDialog.Builder(context)
-        .setTitle("配置NTP服务器")
-        .setView(input)
-        .setMessage("默认：ntp.aliyun.com")
-        .setNegativeButton("取消", null)
-        .setPositiveButton("保存") { _, _
-            -> onSave(input.text.toString().trim().ifBlank { "ntp.aliyun.com" })
-        }
-        .show()
-}
-
-private fun showHmsPickerDialog(
-    context: Context,
-    initialMillis: Long,
-    initialAdvanceMs: Long,
-    onSelected: (Int, Int, Int, Long) -> Unit,
-) {
-    val calendar = Calendar.getInstance().apply { timeInMillis = initialMillis }
-    val hourPicker = NumberPicker(context).apply {
-        minValue = 0
-        maxValue = 23
-        value = calendar.get(Calendar.HOUR_OF_DAY)
-        setFormatter { String.format("%02d", it) }
-    }
-    val minutePicker = NumberPicker(context).apply {
-        minValue = 0
-        maxValue = 59
-        value = calendar.get(Calendar.MINUTE)
-        setFormatter { String.format("%02d", it) }
-    }
-    val secondPicker = NumberPicker(context).apply {
-        minValue = 0
-        maxValue = 59
-        value = 0
-        setFormatter { String.format("%02d", it) }
-    }
-    val advanceInput = EditText(context).apply {
-        inputType = InputType.TYPE_CLASS_NUMBER
-        setText(initialAdvanceMs.coerceAtLeast(0L).toString())
-        setSelection(text?.length ?: 0)
-        hint = "0"
-    }
-
-    val pickerRow = LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        addView(hourPicker, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        addView(minutePicker, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        addView(secondPicker, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-    }
-    val advanceLabel = TextView(context).apply {
-        text = "提前"
-        textSize = 16f
-    }
-    val advanceUnit = TextView(context).apply {
-        text = "ms"
-        textSize = 16f
-    }
-    val advanceRow = LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = android.view.Gravity.CENTER_VERTICAL
-        setPadding(0, 24, 0, 0)
-        addView(advanceLabel)
-        addView(
-            advanceInput,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 24
-                marginEnd = 16
-            }
-        )
-        addView(advanceUnit)
-    }
-    val container = LinearLayout(context).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(40, 20, 40, 10)
-        addView(pickerRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        addView(advanceRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-    }
-
-    AlertDialog.Builder(context)
-        .setTitle("选择时间（hh:mm:ss）")
-        .setView(container)
-        .setNegativeButton("取消", null)
-        .setPositiveButton("确认") { _, _ ->
-            val advanceMs = advanceInput.text?.toString()
-                ?.filter { it.isDigit() }
-                ?.toLongOrNull()
-                ?: 0L
-            onSelected(hourPicker.value, minutePicker.value, secondPicker.value, advanceMs)
-        }
-        .show()
 }
 
 @Composable
