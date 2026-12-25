@@ -1,21 +1,21 @@
-*.iml
-/.gradle
-/.idea
-/.agents
-/keystore
+# Gradle / 构建产物
+.gradle/
+.kotlin/
+build/
+/captures/
+.externalNativeBuild/
+.cxx/
+
+# 本机配置
 /local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
-.DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
-local.properties
+
+# IDE 与 AI 工具
+/.idea/
+*.iml
+/.agents/
+
+# 签名与密钥
+/keystore/
 *.jks
 *.keystore
 *.p12
@@ -25,4 +25,12 @@ signing.properties
 .env
 .env.*
 !.env.example
+
+# 日志与调试转储
 *.log
+*.hprof
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini

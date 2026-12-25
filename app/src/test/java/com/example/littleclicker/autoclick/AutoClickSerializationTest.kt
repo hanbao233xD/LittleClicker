@@ -111,21 +111,38 @@ class AutoClickSerializationTest {
     }
 
     @Test
-    fun expandExecutionSteps_respectsPointRepeatOnly() {
-        val profile = AutoClickProfile(
-            points = listOf(
-                AutoClickPoint(id = 1, x = 10, y = 20, delayMs = 100, touchDurationMs = 40, repeatCount = 2),
-                AutoClickPoint(id = 2, x = 30, y = 40, delayMs = 200, touchDurationMs = 60, repeatCount = 1)
-            ),
-            cycleCount = 2
+    fun profileSerialization_roundTrip_preservesPanelCollapsed() {
+        val restored = AutoClickRepository.profileFromJson(
+            AutoClickRepository.profileToJson(AutoClickProfile(panelCollapsed = true))
         )
 
-        val steps = profile.expandExecutionSteps()
+        assertTrue(restored.panelCollapsed)
+    }
 
-        assertEquals(3, steps.size)
-        assertEquals(listOf(1, 1, 2), steps.map { it.pointId })
-        assertEquals(100L, steps[0].delayMs)
-        assertEquals(60L, steps[2].touchDurationMs)
+    @Test
+    fun profileFromJson_normalizesInvalidPointValues() {
+        val json = """
+            {
+              "points": [
+                { "id": 1, "x": -5, "y": 10, "actionType": "Click", "endX": 50, "endY": 60,
+                  "delayMs": -1, "touchDurationMs": 0, "repeatCount": 0 },
+                { "id": 2, "x": 10, "y": 20, "actionType": "Swipe" },
+                { "id": 3, "x": 0, "y": 0, "actionType": "Recent" }
+              ]
+            }
+        """.trimIndent()
+
+        val points = AutoClickRepository.profileFromJson(json).points
+
+        assertEquals(0, points[0].x)
+        assertNull(points[0].endX)
+        assertNull(points[0].endY)
+        assertEquals(0L, points[0].delayMs)
+        assertEquals(1L, points[0].touchDurationMs)
+        assertEquals(1, points[0].repeatCount)
+        assertEquals(10 + DEFAULT_SWIPE_DISTANCE_PX, points[1].endX)
+        assertEquals(20, points[1].endY)
+        assertEquals(AutoClickActionType.Recents, points[2].actionType)
     }
 
     @Test

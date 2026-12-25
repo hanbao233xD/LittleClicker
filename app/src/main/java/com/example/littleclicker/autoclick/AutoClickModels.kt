@@ -65,12 +65,13 @@ val AutoClickActionType.displayName: String
 val AutoClickActionType.usesScreenCoordinates: Boolean
     get() = when (this) {
         AutoClickActionType.Click, AutoClickActionType.Swipe -> true
-        AutoClickActionType.Home, AutoClickActionType.Back, AutoClickActionType.Recents -> false
-        AutoClickActionType.TextClick -> false
+        AutoClickActionType.Home, AutoClickActionType.Back,
+        AutoClickActionType.Recents, AutoClickActionType.TextClick -> false
     }
 
+/** 识别文字点击最终也是一次点击，同样需要触摸时长。 */
 val AutoClickActionType.usesTouchDuration: Boolean
-    get() = usesScreenCoordinates
+    get() = usesScreenCoordinates || this == AutoClickActionType.TextClick
 
 enum class AutoClickRunState {
     Idle,
@@ -118,35 +119,50 @@ data class AutoClickRecordingState(
     val lastTapAtMillis: Long? = null,
 )
 
-data class AutoClickStep(
-    val pointId: Int,
-    val x: Int,
-    val y: Int,
-    val actionType: AutoClickActionType,
-    val endX: Int?,
-    val endY: Int?,
-    val delayMs: Long,
-    val touchDurationMs: Long,
+/** 滑动终点缺省值：起点右侧 200px。 */
+const val DEFAULT_SWIPE_DISTANCE_PX = 200
+
+private val SCHEDULE_RULE_HMS_REGEX = Regex("""^\d{2}:\d{2}:\d{2}$""")
+
+/** 仅接受 `HH:mm:ss` 格式，其余返回 null。 */
+fun normalizeScheduleRuleHms(raw: String?): String? {
+    val value = raw?.trim().orEmpty()
+    return value.takeIf { it.isNotEmpty() && SCHEDULE_RULE_HMS_REGEX.matches(it) }
+}
+
+/** 统一裁剪动作字段，非滑动动作不保留终点。 */
+fun AutoClickPoint.normalized(): AutoClickPoint {
+    val safeX = x.coerceAtLeast(0)
+    val safeY = y.coerceAtLeast(0)
+    val isSwipe = actionType == AutoClickActionType.Swipe
+    return copy(
+        x = safeX,
+        y = safeY,
+        endX = if (isSwipe) (endX ?: (safeX + DEFAULT_SWIPE_DISTANCE_PX)).coerceAtLeast(0) else null,
+        endY = if (isSwipe) (endY ?: safeY).coerceAtLeast(0) else null,
+        delayMs = delayMs.coerceAtLeast(0L),
+        touchDurationMs = touchDurationMs.coerceAtLeast(1L),
+        repeatCount = repeatCount.coerceAtLeast(1),
+        textFindRetryCount = textFindRetryCount.coerceAtLeast(0),
+        textFindRetryDelayMs = textFindRetryDelayMs.coerceAtLeast(0L),
+    )
+}
+
+/** 统一裁剪配置字段（不修改 id、name、updatedAt）。 */
+fun AutoClickProfile.normalized(): AutoClickProfile = copy(
+    points = points.map { it.normalized() },
+    cycleCount = cycleCount.coerceAtLeast(1),
+    loopIntervalDelayMs = loopIntervalDelayMs.coerceAtLeast(0L),
+    clickRandomOffsetPx = clickRandomOffsetPx.coerceAtLeast(0),
+    randomDelayMs = randomDelayMs.coerceAtLeast(0L),
+    ntpServerHost = ntpServerHost.trim().ifBlank { DEFAULT_NTP_SERVER_HOST },
+    scheduleAdvanceMs = scheduleAdvanceMs.coerceAtLeast(0L),
+    scheduleRuleHms = normalizeScheduleRuleHms(scheduleRuleHms),
 )
 
-fun AutoClickProfile.expandExecutionSteps(): List<AutoClickStep> {
-    if (points.isEmpty()) return emptyList()
+/** 滑动终点（未设置时使用缺省值）。 */
+val AutoClickPoint.resolvedEndX: Int get() = endX ?: (x + DEFAULT_SWIPE_DISTANCE_PX)
+val AutoClickPoint.resolvedEndY: Int get() = endY ?: y
 
-    val steps = mutableListOf<AutoClickStep>()
-    points.forEach { point ->
-        val safeRepeatCount = point.repeatCount.coerceAtLeast(1)
-        repeat(safeRepeatCount) {
-            steps += AutoClickStep(
-                pointId = point.id,
-                x = point.x,
-                y = point.y,
-                actionType = point.actionType,
-                endX = point.endX,
-                endY = point.endY,
-                delayMs = point.delayMs.coerceAtLeast(0L),
-                touchDurationMs = point.touchDurationMs.coerceAtLeast(1L)
-            )
-        }
-    }
-    return steps
-}
+val AutoClickRunState.isExecuting: Boolean
+    get() = this == AutoClickRunState.Running || this == AutoClickRunState.Paused
