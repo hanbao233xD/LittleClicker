@@ -22,7 +22,10 @@ import com.example.littleclicker.autoclick.usesTouchDuration
  * 动作管理页与动作悬浮窗共用的动作弹窗。
  * 返回未显示的 [AlertDialog]，调用方可先设置窗口类型、监听器后再 `show()`。
  */
-internal fun createAddActionDialog(context: Context): AlertDialog {
+internal fun createAddActionDialog(
+    context: Context,
+    onAdded: (AutoClickPoint) -> Unit = {},
+): AlertDialog {
     val types = AutoClickActionType.entries
     return AlertDialog.Builder(context)
         .setTitle("添加动作")
@@ -30,6 +33,7 @@ internal fun createAddActionDialog(context: Context): AlertDialog {
             val type = types[which]
             val point = AutoClickCoordinator.addAction(type)
             Toast.makeText(context, "已添加：${type.displayName} #${point.id}", Toast.LENGTH_SHORT).show()
+            onAdded(point)
         }
         .setNegativeButton("取消", null)
         .create()

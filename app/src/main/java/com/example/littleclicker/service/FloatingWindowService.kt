@@ -30,8 +30,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -40,6 +42,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -122,6 +126,8 @@ class FloatingWindowService : LifecycleService() {
     private var panelOffset: IntOffset = IntOffset(72, 180)
 
     private val pointViews = linkedMapOf<Int, PointOverlayGroup>()
+    /** 是否隐藏屏幕上的全部点位；仅本次悬浮窗有效，重新打开后恢复显示，不影响执行。 */
+    private val pointsHidden = MutableStateFlow(false)
     private val viewHosts = mutableMapOf<ComposeView, OverlayHost>()
     private var profileCollectJob: Job? = null
     private var runtimeCollectJob: Job? = null
@@ -228,12 +234,14 @@ class FloatingWindowService : LifecycleService() {
                     val runtime by AutoClickCoordinator.runtime.collectAsState()
                     val recording by AutoClickCoordinator.recording.collectAsState()
                     val profile by AutoClickCoordinator.profile.collectAsState()
+                    val isPointsHidden by pointsHidden.collectAsState()
                     FloatingPanel(
                         runState = runtime.state,
                         runMessage = runtime.message,
                         isRecording = recording.isRecording,
                         isLayoutLocked = profile.layoutLocked,
                         isCollapsed = profile.panelCollapsed,
+                        isPointsHidden = isPointsHidden,
                         onToggleCollapse = {
                             AutoClickCoordinator.updatePanelCollapsed(!profile.panelCollapsed)
                         },
@@ -270,7 +278,12 @@ class FloatingWindowService : LifecycleService() {
                             if (!changed) toast("当前状态无法切换录制")
                         },
                         onAddAction = {
-                            showAsOverlay(createAddActionDialog(this@FloatingWindowService))
+                            showAsOverlay(
+                                createAddActionDialog(this@FloatingWindowService) { added ->
+                                    // 隐藏状态下新增点位时恢复显示，否则看不到新点位、无法调整位置。
+                                    if (added.actionType.usesScreenCoordinates) setPointsHidden(false)
+                                }
+                            )
                         },
                         onDeleteLatest = {
                             val removed = AutoClickCoordinator.removeLatestPoint()
@@ -296,6 +309,11 @@ class FloatingWindowService : LifecycleService() {
                             }
                             toast(tip)
                         },
+                        onTogglePointsHidden = {
+                            val nextHidden = !isPointsHidden
+                            setPointsHidden(nextHidden)
+                            toast(if (nextHidden) "点位已隐藏" else "点位已显示")
+                        },
                         onClosePanel = {
                             val saved = persistProfileBeforeClose(showFailureToast = true)
                             toast(if (saved) "动作悬浮窗已关闭" else "动作悬浮窗已关闭（本次保存失败）")
@@ -320,7 +338,18 @@ class FloatingWindowService : LifecycleService() {
         syncOverlayCoordinateOffset(view, params)
     }
 
+    private fun setPointsHidden(hidden: Boolean) {
+        if (pointsHidden.value == hidden) return
+        pointsHidden.value = hidden
+        rebuildPointOverlaysFromProfile()
+    }
+
     private fun syncPointOverlays(points: List<AutoClickPoint>) {
+        // 隐藏时直接移除点位窗口，既不显示也不拦截触摸。
+        if (pointsHidden.value) {
+            clearPointOverlays()
+            return
+        }
         val pointIds = points.map { it.id }.toSet()
         val removedIds = pointViews.keys.filter { it !in pointIds }
         removedIds.forEach { id ->
@@ -350,9 +379,13 @@ class FloatingWindowService : LifecycleService() {
         }
     }
 
-    private fun rebuildPointOverlaysFromProfile() {
+    private fun clearPointOverlays() {
         pointViews.values.forEach(::removePointOverlayGroup)
         pointViews.clear()
+    }
+
+    private fun rebuildPointOverlaysFromProfile() {
+        clearPointOverlays()
         syncPointOverlays(AutoClickCoordinator.profile.value.points)
         setPointOverlaysTouchable(shouldPointOverlaysBeTouchableNow())
     }
@@ -933,8 +966,7 @@ class FloatingWindowService : LifecycleService() {
         recordCaptureView = null
         recordCaptureLayoutParams = null
 
-        pointViews.values.forEach(::removePointOverlayGroup)
-        pointViews.clear()
+        clearPointOverlays()
         viewHosts.clear()
         ignoreRecordInputUntilMillis = 0L
         pointEditOverlayLowered = false
@@ -1116,6 +1148,7 @@ private fun FloatingPanel(
     isRecording: Boolean,
     isLayoutLocked: Boolean,
     isCollapsed: Boolean,
+    isPointsHidden: Boolean,
     onToggleCollapse: () -> Unit,
     onSizeChanged: (IntSize) -> Unit,
     onDrag: (IntOffset) -> Unit,
@@ -1124,6 +1157,7 @@ private fun FloatingPanel(
     onAddAction: () -> Unit,
     onDeleteLatest: () -> Unit,
     onToggleLayoutLock: () -> Unit,
+    onTogglePointsHidden: () -> Unit,
     onClosePanel: () -> Unit,
     isDarkTheme: Boolean,
     scaleFactor: Float,
@@ -1173,6 +1207,8 @@ private fun FloatingPanel(
                     )
             )
             Column(
+                // 横屏高度不足以放下全部按钮时可滚动，保证底部按钮可达。
+                modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(sideButtonSpacing),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -1216,6 +1252,14 @@ private fun FloatingPanel(
                         scaleFactor = scaleFactor
                     )
                 }
+                // 折叠时也保留，便于与面板折叠配合，只留一个小悬浮窗。
+                PanelActionButton(
+                    icon = if (isPointsHidden) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                    contentDescription = if (isPointsHidden) "点位已隐藏，点击显示" else "点位显示中，点击隐藏",
+                    onClick = onTogglePointsHidden,
+                    isDarkTheme = isDarkTheme,
+                    scaleFactor = scaleFactor
+                )
                 PanelActionButton(
                     icon = Icons.Filled.Close,
                     contentDescription = "关闭悬浮窗",

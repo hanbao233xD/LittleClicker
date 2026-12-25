@@ -214,14 +214,14 @@ object AutoClickCoordinator {
     }
 
     fun addAction(actionType: AutoClickActionType): AutoClickPoint {
-        // 新坐标点沿对角线错开，避免与已有点位重叠。
-        val base = 240 + _profile.value.points.size * 120
+        val metrics = appContext?.resources?.displayMetrics
         return appendPoint { nextId ->
-            if (actionType.usesScreenCoordinates) {
-                AutoClickPoint(id = nextId, x = base, y = base, actionType = actionType).normalized()
-            } else {
-                AutoClickPoint(id = nextId, x = 0, y = 0, actionType = actionType)
-            }
+            newPointAtScreenCenter(
+                id = nextId,
+                actionType = actionType,
+                screenWidth = metrics?.widthPixels ?: 0,
+                screenHeight = metrics?.heightPixels ?: 0,
+            )
         }
     }
 

@@ -146,6 +146,23 @@ class AutoClickSerializationTest {
     }
 
     @Test
+    fun newPointAtScreenCenter_placesPointInMiddle() {
+        val click = newPointAtScreenCenter(1, AutoClickActionType.Click, 1080, 2400)
+        assertEquals(540, click.x)
+        assertEquals(1200, click.y)
+
+        val swipe = newPointAtScreenCenter(2, AutoClickActionType.Swipe, 1080, 2400)
+        assertEquals(440, swipe.x)
+        assertEquals(640, swipe.endX)
+        assertEquals(1200, swipe.y)
+        assertEquals(1200, swipe.endY)
+
+        val home = newPointAtScreenCenter(3, AutoClickActionType.Home, 1080, 2400)
+        assertEquals(0, home.x)
+        assertNull(home.endX)
+    }
+
+    @Test
     fun scheduleAtHms_whenPast_rollsToNextDay() {
         val nowMillis = AutoClickCoordinator.currentAlignedNowMillis()
         val now = Calendar.getInstance().apply {
