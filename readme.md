@@ -1,57 +1,84 @@
-![定时点击器 Ultra 宣传图](docs/img/readme_hero.png)
+<img src="app/src/main/res/drawable/icon.jpg" width="96" alt="定时点击器 Ultra 图标">
 
-# 定时点击器Ultra
+# 定时点击器 Ultra
 
-视频演示/Demo ：https://www.bilibili.com/video/BV1QBQ1ByE7U/
+一个安卓上的自动点击小工具。把要点的地方录下来，设好时间，到点它就替你点。
 
-定时点击器 Ultra 是一个基于 Android 无障碍服务的自动点击工具，面向需要定时触发、重复执行、录制动作和管理多套点击配置的场景。项目使用 Kotlin、Jetpack Compose 与 Miuix 构建界面，支持悬浮窗录制、动作编排、NTP 校时和本地配置导入导出。
+安卓 8.0 以上能用，免费，不需要 root。
 
-> 请在合法、合规、符合目标 App 使用规则的场景中使用本工具。
+**下载：[官网](https://littlecold.cn/)** 或 [GitHub](https://github.com/hanbao233xD/LittleClicker/releases/latest)（选 `LittleClicker.apk`，另一个 `.aab` 文件手机装不了）
 
-> 本软件使用100% AI Coding，如果有屎山，尽请谅解
+不想看字的话，这里有[视频演示](https://www.bilibili.com/video/BV1QBQ1ByE7U/)。
 
-## 核心功能
+<p>
+  <img src="docs/img/main.jpg" width="24%" alt="首页">
+  <img src="docs/img/settings.jpg" width="24%" alt="参数设置">
+  <img src="docs/img/config_manage.jpg" width="24%" alt="配置管理">
+  <img src="docs/img/ntp.jpg" width="24%" alt="定时">
+</p>
 
-- 无障碍手势执行：通过 `dispatchGesture` 执行点击与滑动，并支持 Home、Back、多任务等系统动作。
-- 悬浮窗录制：通过可拖拽悬浮面板录制动作、添加动作、编辑动作和运行脚本。
-- 精准定时：支持 `HH:mm:ss` 定时触发、跨天顺延、NTP 校时和独立定时悬浮窗。
-- 参数控制：支持循环模式、循环间隔、点击随机偏移、随机加减延迟、单动作延迟、触摸时长与重复次数。
-- 配置管理：支持保存当前配置、另存为新配置、复制、加载、删除、导入和分享 JSON 配置。
-- 运行保护：支持音量下键强制停止，录制与执行互斥，降低误触和重复录制风险。
-- Miuix 风格界面：主要页面采用 Miuix 组件，并适配深浅色模式。
+## 怎么用
 
-## 界面预览
+1. 打开 App，按首页的提示开启「悬浮窗权限」和「无障碍服务」。
+2. 打开「悬浮窗开关」，屏幕上会多出一个小面板。
+3. 切到你要操作的 App，点面板上的「录」，照平常那样点一遍，完事点「停」。录的时候每点一下会慢半拍才有反应，这是正常的，等页面动了再点下一步。
+4. 点 ▶ 试跑一遍，看看对不对。
 
-| 首页控制 | 参数设置 | 配置管理 | NTP 定时 |
-| --- | --- | --- | --- |
-| ![](docs/img/main.jpg) | ![](docs/img/settings.jpg) | ![](docs/img/config_manage.jpg) | ![](docs/img/ntp.jpg) |
+**想让它停下来，按音量下键。**
 
-## 安装使用
+不想录也可以点面板上的「+」，加一个点击，然后把屏幕上的圆点拖到要点的位置。长按圆点能改等待时间、点几次，也能删掉它。
 
-打开[官网](https://littlecold.cn/)，下载并安装，给予权限即可。
+面板挡住东西了，就按住顶上的小条拖走，点一下小条可以收起来。
 
-## 权限说明
+## 定时
 
-- 无障碍服务：用于执行自动点击、滑动和系统导航手势。
-- 悬浮窗权限：用于显示动作悬浮窗、定时悬浮窗和运行提示层。
-- 忽略电池优化：降低长时间等待定时触发时被系统清理的概率。
-- 网络权限：用于 NTP 服务器校时和应用更新/公告检查。
-- 存储相关权限：用于兼容不同 Android 版本下的配置导入、导出与分享。
+在首页「定时」里点「选择时间」，选好时分秒，确认就行。如果这个时间今天已经过了，会算到明天。
 
-## 构建
+- 到点之前，手机要亮着屏，并且停在你要点的那个页面。App 不会帮你亮屏解锁。
+- 定时只管一次，不会每天重复。
+- 时间是联网校准过的，手机自己的时钟不准也没关系，开始前一分钟内还会再校一次。
+- 如果总是慢一点点，可以在选时间的时候填「提前执行」，单位是毫秒，1000 毫秒是 1 秒。
 
-项目依赖 Android Gradle Plugin、Kotlin、Jetpack Compose、Material3、Navigation Compose、Gson 和 Miuix。
+## 其他功能
 
-```powershell
-.\gradlew.bat :app:assembleDebug
-```
+- 在「参数设置」里可以改成跑很多遍，或者一直循环到你喊停。
+- 除了点击和滑动，还能加返回、回桌面、打开多任务。
+- 按钮位置老是变？用「识别文字点击」，填上按钮上的字，它会自己在屏幕上找。
+- 「配置管理」里可以存好几套，也可以分享给朋友导入。对方手机屏幕不一样大的话，位置要重新调一下。
+- 「悬浮时间」会把校准过的时间显示在屏幕上，只想看个准点时间的话，单开这个就行，不用开无障碍。
 
-Release 构建需要本地提供 `keystore/release-signing.properties`，否则 Gradle 会主动中断，避免误产出未签名发布包。
+## 常见问题
 
-## 项目结构
+**无障碍服务打不开，提示“受限制的设置”？**
 
-- `app/src/main/java/com/example/littleclicker/autoclick`：自动点击数据模型、仓库、协调器和 NTP 客户端。
-- `app/src/main/java/com/example/littleclicker/service`：无障碍服务、动作悬浮窗服务、定时悬浮窗服务。
-- `app/src/main/java/com/example/littleclicker/ui`：Compose/Miuix 页面与通用 UI 工具。
-- `docs/img`：README 截图资源。
-- `releases`：已导出的 APK/AAB 包。
+安卓 13 以上对自己下载安装的 App 有这个限制。去系统设置里找到定时点击器的应用信息页，点右上角菜单，选“允许受限制的设置”，再回来开启。不同手机的位置可能不太一样。
+
+**到点了没反应？**
+
+先看首页有没有提示权限没开，有些手机清理后台时会顺手把无障碍关掉。建议把「忽略电池优化」也打开，设好定时后别把 App 从后台划掉。另外，App 重启后定时默认会清空，想保留的话，把首页最下面的「重启后清除定时设置」关掉。
+
+**定时设错了怎么办？**
+
+重新选一次时间，会盖掉原来的。不想要了，就去系统设置里把 App 强行停止，下次用之前重新开一下无障碍。
+
+**点的位置有一点点偏？**
+
+默认每次点击会随机偏几个像素。在「参数设置」里把「点击随机偏移」改成 0 就不偏了。
+
+**为什么要这么多权限？**
+
+无障碍用来替你点屏幕，悬浮窗用来显示小面板，存储用来导入配置文件，联网用来校准时间、检查更新、拉取公告和首页那句“一言”。你的点击配置存在自己手机上，App 不会上传。
+
+## 反馈
+
+遇到 bug 或者想要什么功能，来 [QQ 群](https://qm.qq.com/q/vTyFd6Fsti)说一声，或者[提个 issue](https://github.com/hanbao233xD/LittleClicker/issues)。觉得好用的话，点个 Star 吧 QWQ
+
+这个 App 的代码全是 AI 写的，要是碰到屎山，还请见谅。
+
+## 最后说一句
+
+有些 App 和游戏不允许自动点击，用之前先看看对方的规则，别拿来做违法违规的事。
+
+---
+
+<sub>想自己编译：先准备好签名文件 `keystore/release-signing.properties`（写上 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`），没有它连调试版也编译不了。然后运行 `./gradlew :app:assembleDebug`，Windows 用 `.\gradlew.bat`。</sub>
