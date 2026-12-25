@@ -148,6 +148,20 @@ fun AutoClickPoint.normalized(): AutoClickPoint {
     )
 }
 
+/** 新动作默认位于屏幕中心；滑动以中心为中点水平展开，非坐标动作不使用位置。 */
+internal fun newPointAtScreenCenter(
+    id: Int,
+    actionType: AutoClickActionType,
+    screenWidth: Int,
+    screenHeight: Int,
+): AutoClickPoint {
+    if (!actionType.usesScreenCoordinates) return AutoClickPoint(id = id, x = 0, y = 0, actionType = actionType)
+    val centerX = screenWidth / 2
+    val centerY = screenHeight / 2
+    val startX = if (actionType == AutoClickActionType.Swipe) centerX - DEFAULT_SWIPE_DISTANCE_PX / 2 else centerX
+    return AutoClickPoint(id = id, x = startX, y = centerY, actionType = actionType).normalized()
+}
+
 /** 统一裁剪配置字段（不修改 id、name、updatedAt）。 */
 fun AutoClickProfile.normalized(): AutoClickProfile = copy(
     points = points.map { it.normalized() },
