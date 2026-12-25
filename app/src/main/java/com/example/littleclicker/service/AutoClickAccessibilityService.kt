@@ -310,10 +310,14 @@ class AutoClickAccessibilityService : AccessibilityService() {
             }
 
             AutoClickActionType.Swipe -> {
-                val startX = AutoClickCoordinator.toScreenCoordinateX(point.x)
-                val startY = AutoClickCoordinator.toScreenCoordinateY(point.y)
-                val endX = AutoClickCoordinator.toScreenCoordinateX(point.resolvedEndX)
-                val endY = AutoClickCoordinator.toScreenCoordinateY(point.resolvedEndY)
+                val (startX, startY) = clampToScreen(
+                    x = AutoClickCoordinator.toScreenCoordinateX(point.x),
+                    y = AutoClickCoordinator.toScreenCoordinateY(point.y)
+                )
+                val (endX, endY) = clampToScreen(
+                    x = AutoClickCoordinator.toScreenCoordinateX(point.resolvedEndX),
+                    y = AutoClickCoordinator.toScreenCoordinateY(point.resolvedEndY)
+                )
                 dispatchSwipe(
                     startX = startX,
                     startY = startY,
@@ -470,15 +474,17 @@ class AutoClickAccessibilityService : AccessibilityService() {
         randomOffsetPx: Int,
     ): Pair<Int, Int> {
         val safeOffset = randomOffsetPx.coerceAtLeast(0)
-        if (safeOffset <= 0) return x to y
+        if (safeOffset <= 0) return clampToScreen(x, y)
 
         val dx = Random.nextInt(from = -safeOffset, until = safeOffset + 1)
         val dy = Random.nextInt(from = -safeOffset, until = safeOffset + 1)
-        val width = resources.displayMetrics.widthPixels.coerceAtLeast(1)
-        val height = resources.displayMetrics.heightPixels.coerceAtLeast(1)
-        val boundedX = (x + dx).coerceIn(0, width - 1)
-        val boundedY = (y + dy).coerceIn(0, height - 1)
-        return boundedX to boundedY
+        return clampToScreen(x + dx, y + dy)
+    }
+
+    /** 屏幕外的手势不会生效，统一收回到屏幕边缘，与点位显示位置一致。 */
+    private fun clampToScreen(x: Int, y: Int): Pair<Int, Int> {
+        val screen = realScreenSize()
+        return x.coerceIn(0, screen.width - 1) to y.coerceIn(0, screen.height - 1)
     }
 
     /** 每个可中断步骤前调用：已取消则抛出，暂停则等待。 */

@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -128,6 +129,8 @@ class FloatingWindowService : LifecycleService() {
     private var recordCaptureLayoutParams: WindowManager.LayoutParams? = null
     private var panelSize: IntSize = IntSize.Zero
     private var panelOffset: IntOffset = IntOffset(72, 180)
+    /** 悬浮窗坐标原点在屏幕上的位置（通常位于状态栏下方），由面板实际位置测得。 */
+    private var overlayOrigin: IntOffset = IntOffset.Zero
 
     private val pointViews = linkedMapOf<Int, PointOverlayGroup>()
     /** 是否隐藏屏幕上的全部点位；仅本次悬浮窗有效，重新打开后恢复显示，不影响执行。 */
@@ -375,13 +378,17 @@ class FloatingWindowService : LifecycleService() {
                     removePointOverlayGroup(pointViews.remove(point.id))
                     return@forEach
                 }
-                syncSwipePointOverlay(pointId = point.id, start = pointCenter, end = pointEnd)
+                syncSwipePointOverlay(
+                    pointId = point.id,
+                    start = clampPointCenter(pointCenter),
+                    end = clampPointCenter(pointEnd)
+                )
             } else {
                 if (!isPointCenterVisibleOnScreen(pointCenter)) {
                     removePointOverlayGroup(pointViews.remove(point.id))
                     return@forEach
                 }
-                syncClickPointOverlay(pointId = point.id, center = pointCenter)
+                syncClickPointOverlay(pointId = point.id, center = clampPointCenter(pointCenter))
             }
         }
         syncCenterDots(points)
@@ -390,9 +397,9 @@ class FloatingWindowService : LifecycleService() {
     private fun syncCenterDots(points: List<AutoClickPoint>) {
         val centers = buildMap {
             points.filter { it.id in pointViews }.forEach { point ->
-                put(point.id to false, IntOffset(point.x, point.y))
+                put(point.id to false, clampPointCenter(IntOffset(point.x, point.y)))
                 if (point.actionType == AutoClickActionType.Swipe) {
-                    put(point.id to true, IntOffset(point.resolvedEndX, point.resolvedEndY))
+                    put(point.id to true, clampPointCenter(IntOffset(point.resolvedEndX, point.resolvedEndY)))
                 }
             }
         }
@@ -667,23 +674,22 @@ class FloatingWindowService : LifecycleService() {
 
     private fun clampPanel(offset: IntOffset): IntOffset {
         val screen = getScreenSize()
-        val maxX = (screen.width - panelSize.width).coerceAtLeast(0)
-        val maxY = (screen.height - panelSize.height).coerceAtLeast(0)
+        val maxX = (screen.width - overlayOrigin.x - panelSize.width).coerceAtLeast(0)
+        val maxY = (screen.height - overlayOrigin.y - panelSize.height).coerceAtLeast(0)
         return IntOffset(
             x = offset.x.coerceIn(0, maxX),
             y = offset.y.coerceIn(0, maxY)
         )
     }
 
+    /** 把点位中心限制在屏幕内；气泡自身可以越过屏幕边缘，因此中心能到达最边上的像素。 */
     private fun clampPointCenter(center: IntOffset): IntOffset {
         val screen = getScreenSize()
-        val minX = bubbleHalfPx
-        val minY = bubbleHalfPx
-        val maxX = (screen.width - bubbleHalfPx).coerceAtLeast(minX)
-        val maxY = (screen.height - bubbleHalfPx).coerceAtLeast(minY)
+        val maxX = (screen.width - overlayOrigin.x - 1).coerceAtLeast(0)
+        val maxY = (screen.height - overlayOrigin.y - 1).coerceAtLeast(0)
         return IntOffset(
-            x = center.x.coerceIn(minX, maxX),
-            y = center.y.coerceIn(minY, maxY)
+            x = center.x.coerceIn(0, maxX),
+            y = center.y.coerceIn(0, maxY)
         )
     }
 
@@ -702,18 +708,19 @@ class FloatingWindowService : LifecycleService() {
             val location = IntArray(2)
             runCatching { view.getLocationOnScreen(location) }
                 .onSuccess {
-                    AutoClickCoordinator.updateOverlayCoordinateOffset(
-                        offsetX = location[0] - params.x,
-                        offsetY = location[1] - params.y
-                    )
+                    val origin = IntOffset(location[0] - params.x, location[1] - params.y)
+                    AutoClickCoordinator.updateOverlayCoordinateOffset(offsetX = origin.x, offsetY = origin.y)
+                    if (origin != overlayOrigin) {
+                        // 可用范围随原点变化，重新约束面板和点位。
+                        overlayOrigin = origin
+                        updatePanelOffset(panelOffset)
+                        syncPointOverlays(AutoClickCoordinator.profile.value.points)
+                    }
                 }
         }
     }
 
-    private fun getScreenSize(): IntSize {
-        val dm = resources.displayMetrics
-        return IntSize(dm.widthPixels, dm.heightPixels)
-    }
+    private fun getScreenSize(): IntSize = realScreenSize()
 
     private fun isPointCenterVisibleOnScreen(center: IntOffset): Boolean {
         val screen = getScreenSize()
@@ -837,7 +844,9 @@ class FloatingWindowService : LifecycleService() {
         ).apply {
             x = 0
             y = 0
-            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            // 录制层铺满可用区域即可，不需要越界。
+            flags = (flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS.inv()) or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
         addManagedOverlayView(view, params)
         recordCaptureView = view
@@ -921,7 +930,9 @@ class FloatingWindowService : LifecycleService() {
             width,
             height,
             type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            // NO_LIMITS：允许窗口越过屏幕边缘。否则系统会把贴边的窗口推回屏幕内，
+            // 气泡中心到不了边缘，按面板位置测得的坐标原点也会出错，导致点击偏移。
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.START or Gravity.TOP
@@ -1382,6 +1393,8 @@ private fun TargetBubble(
     Box(
         modifier = Modifier
             .size(containerSize)
+            // 点位贴近左右边缘时，避免拖动被系统识别为返回手势。
+            .systemGestureExclusion()
             .pointerInput(Unit) {
                 detectTapGestures(onLongPress = { onLongPress() })
             }
