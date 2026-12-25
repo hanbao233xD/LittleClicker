@@ -1,4 +1,4 @@
-<img src="app/src/main/res/drawable/icon.jpg" width="96" alt="定时点击器 Ultra 图标">
+![定时点击器 Ultra 宣传图](docs/img/readme_hero.png)
 
 # 定时点击器 Ultra
 
