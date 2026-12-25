@@ -150,7 +150,7 @@ object AutoClickRepository {
                 endX = point.endX,
                 endY = point.endY,
                 delayMs = point.delayMs ?: 200L,
-                touchDurationMs = point.touchDurationMs ?: 50L,
+                touchDurationMs = point.touchDurationMs ?: DEFAULT_TOUCH_DURATION_MS,
                 repeatCount = point.repeatCount ?: 1,
                 targetText = point.targetText ?: "",
                 textFindRetryCount = point.textFindRetryCount ?: DEFAULT_TEXT_FIND_RETRY_COUNT,

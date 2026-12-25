@@ -163,6 +163,21 @@ class AutoClickSerializationTest {
     }
 
     @Test
+    fun addAction_usesGivenTouchDuration() {
+        val click = AutoClickCoordinator.addAction(AutoClickActionType.Click)
+        val longPress = AutoClickCoordinator.addAction(AutoClickActionType.Click, LONG_PRESS_DURATION_MS)
+        try {
+            assertEquals(DEFAULT_TOUCH_DURATION_MS, click.touchDurationMs)
+            assertEquals(AutoClickActionType.Click, longPress.actionType)
+            assertEquals(1_000L, longPress.touchDurationMs)
+            assertEquals(longPress, AutoClickCoordinator.profile.value.points.last())
+        } finally {
+            AutoClickCoordinator.removePoint(longPress.id)
+            AutoClickCoordinator.removePoint(click.id)
+        }
+    }
+
+    @Test
     fun scheduleAtHms_whenPast_rollsToNextDay() {
         val nowMillis = AutoClickCoordinator.currentAlignedNowMillis()
         val now = Calendar.getInstance().apply {

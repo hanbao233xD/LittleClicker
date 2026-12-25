@@ -213,7 +213,10 @@ object AutoClickCoordinator {
         }
     }
 
-    fun addAction(actionType: AutoClickActionType): AutoClickPoint {
+    fun addAction(
+        actionType: AutoClickActionType,
+        touchDurationMs: Long = DEFAULT_TOUCH_DURATION_MS,
+    ): AutoClickPoint {
         val metrics = appContext?.resources?.displayMetrics
         return appendPoint { nextId ->
             newPointAtScreenCenter(
@@ -221,7 +224,7 @@ object AutoClickCoordinator {
                 actionType = actionType,
                 screenWidth = metrics?.widthPixels ?: 0,
                 screenHeight = metrics?.heightPixels ?: 0,
-            )
+            ).copy(touchDurationMs = touchDurationMs)
         }
     }
 
@@ -254,7 +257,7 @@ object AutoClickCoordinator {
                 endX = endX ?: startX,
                 endY = endY ?: startY,
                 delayMs = delay,
-                touchDurationMs = touchDurationMs ?: 50L,
+                touchDurationMs = touchDurationMs ?: DEFAULT_TOUCH_DURATION_MS,
             ).normalized()
         }
 
