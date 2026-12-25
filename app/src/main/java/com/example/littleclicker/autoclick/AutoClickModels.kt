@@ -8,7 +8,7 @@ data class AutoClickPoint(
     val endX: Int? = null,
     val endY: Int? = null,
     val delayMs: Long = 200L,
-    val touchDurationMs: Long = 50L,
+    val touchDurationMs: Long = DEFAULT_TOUCH_DURATION_MS,
     val repeatCount: Int = 1,
     val targetText: String = "",
     val textFindRetryCount: Int = DEFAULT_TEXT_FIND_RETRY_COUNT,
@@ -16,6 +16,9 @@ data class AutoClickPoint(
     val continuousRetry: Boolean = false,
 )
 
+const val DEFAULT_TOUCH_DURATION_MS = 50L
+/** 菜单“长按”创建的点击点所用的触摸时长。 */
+const val LONG_PRESS_DURATION_MS = 1_000L
 const val DEFAULT_NTP_SERVER_HOST = "ntp.aliyun.com"
 const val DEFAULT_LOOP_INTERVAL_DELAY_MS = 200L
 const val DEFAULT_CLICK_RANDOM_OFFSET_PX = 6

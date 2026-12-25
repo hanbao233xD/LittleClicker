@@ -12,11 +12,29 @@ import android.widget.Toast
 import com.example.littleclicker.autoclick.AutoClickActionType
 import com.example.littleclicker.autoclick.AutoClickCoordinator
 import com.example.littleclicker.autoclick.AutoClickPoint
+import com.example.littleclicker.autoclick.DEFAULT_TOUCH_DURATION_MS
+import com.example.littleclicker.autoclick.LONG_PRESS_DURATION_MS
 import com.example.littleclicker.autoclick.displayName
 import com.example.littleclicker.autoclick.resolvedEndX
 import com.example.littleclicker.autoclick.resolvedEndY
 import com.example.littleclicker.autoclick.usesScreenCoordinates
 import com.example.littleclicker.autoclick.usesTouchDuration
+
+private data class AddActionOption(
+    val label: String,
+    val actionType: AutoClickActionType,
+    val touchDurationMs: Long = DEFAULT_TOUCH_DURATION_MS,
+)
+
+/** “长按”是触摸时长更长的普通点击，不是独立的动作类型，紧跟在“点击”之后。 */
+private val addActionOptions: List<AddActionOption> = AutoClickActionType.entries.flatMap { type ->
+    val option = AddActionOption(label = type.displayName, actionType = type)
+    if (type == AutoClickActionType.Click) {
+        listOf(option, AddActionOption("长按", type, LONG_PRESS_DURATION_MS))
+    } else {
+        listOf(option)
+    }
+}
 
 /**
  * 动作管理页与动作悬浮窗共用的动作弹窗。
@@ -26,13 +44,13 @@ internal fun createAddActionDialog(
     context: Context,
     onAdded: (AutoClickPoint) -> Unit = {},
 ): AlertDialog {
-    val types = AutoClickActionType.entries
+    val options = addActionOptions
     return AlertDialog.Builder(context)
         .setTitle("添加动作")
-        .setItems(types.map { it.displayName }.toTypedArray()) { _, which ->
-            val type = types[which]
-            val point = AutoClickCoordinator.addAction(type)
-            Toast.makeText(context, "已添加：${type.displayName} #${point.id}", Toast.LENGTH_SHORT).show()
+        .setItems(options.map { it.label }.toTypedArray()) { _, which ->
+            val option = options[which]
+            val point = AutoClickCoordinator.addAction(option.actionType, option.touchDurationMs)
+            Toast.makeText(context, "已添加：${option.label} #${point.id}", Toast.LENGTH_SHORT).show()
             onAdded(point)
         }
         .setNegativeButton("取消", null)

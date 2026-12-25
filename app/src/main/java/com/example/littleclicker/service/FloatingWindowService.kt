@@ -6,10 +6,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -113,6 +116,8 @@ import kotlin.math.roundToInt
 
 private const val FLOATING_PANEL_SCALE_FACTOR = 1f
 private const val POINT_BUBBLE_SCALE_FACTOR = 0.75f
+private const val CENTER_DOT_SIZE_DP = 6f
+private const val CENTER_DOT_COLOR = 0xFFFF3B30.toInt()
 
 class FloatingWindowService : LifecycleService() {
 
@@ -124,18 +129,24 @@ class FloatingWindowService : LifecycleService() {
     private var recordCaptureLayoutParams: WindowManager.LayoutParams? = null
     private var panelSize: IntSize = IntSize.Zero
     private var panelOffset: IntOffset = IntOffset(72, 180)
+    /** 悬浮窗坐标原点在屏幕上的位置（通常位于状态栏下方），由面板实际位置测得。 */
+    private var overlayOrigin: IntOffset = IntOffset.Zero
 
     private val pointViews = linkedMapOf<Int, PointOverlayGroup>()
     /** 是否隐藏屏幕上的全部点位；仅本次悬浮窗有效，重新打开后恢复显示，不影响执行。 */
     private val pointsHidden = MutableStateFlow(false)
-    private val viewHosts = mutableMapOf<ComposeView, OverlayHost>()
+    /** 点位中心红点，始终位于所有点位窗口之上；键为（点位 id，是否为滑动终点）。 */
+    private val centerDots = linkedMapOf<Pair<Int, Boolean>, CenterDot>()
+    /** 新增气泡窗口会盖住已有红点，置位后下次同步时重建红点以恢复置顶。 */
+    private var centerDotsCovered = false
+    private val viewHosts = mutableMapOf<View, OverlayHost>()
     private var profileCollectJob: Job? = null
     private var runtimeCollectJob: Job? = null
     private var recordingCollectJob: Job? = null
     private var displayMonitorJob: Job? = null
     private var recordCapturePassthroughJob: Job? = null
     private var pointEditDialog: AlertDialog? = null
-    private var pointEditOverlayLowered: Boolean = false
+    private var overlaysLoweredForDialog: Boolean = false
     @Volatile
     private var ignoreRecordInputUntilMillis: Long = 0L
 
@@ -144,6 +155,10 @@ class FloatingWindowService : LifecycleService() {
     }
     private val bubbleHalfPx: Int
         get() = bubbleSizePx / 2
+
+    private val centerDotSizePx by lazy {
+        (CENTER_DOT_SIZE_DP * resources.displayMetrics.density).roundToInt().coerceAtLeast(2)
+    }
 
     private lateinit var viewTreeSavedStateOwner: OverlaySavedStateOwner
 
@@ -278,12 +293,7 @@ class FloatingWindowService : LifecycleService() {
                             if (!changed) toast("当前状态无法切换录制")
                         },
                         onAddAction = {
-                            showAsOverlay(
-                                createAddActionDialog(this@FloatingWindowService) { added ->
-                                    // 隐藏状态下新增点位时恢复显示，否则看不到新点位、无法调整位置。
-                                    if (added.actionType.usesScreenCoordinates) setPointsHidden(false)
-                                }
-                            )
+                            showAddActionDialog()
                         },
                         onDeleteLatest = {
                             val removed = AutoClickCoordinator.removeLatestPoint()
@@ -368,20 +378,76 @@ class FloatingWindowService : LifecycleService() {
                     removePointOverlayGroup(pointViews.remove(point.id))
                     return@forEach
                 }
-                syncSwipePointOverlay(pointId = point.id, start = pointCenter, end = pointEnd)
+                syncSwipePointOverlay(
+                    pointId = point.id,
+                    start = clampPointCenter(pointCenter),
+                    end = clampPointCenter(pointEnd)
+                )
             } else {
                 if (!isPointCenterVisibleOnScreen(pointCenter)) {
                     removePointOverlayGroup(pointViews.remove(point.id))
                     return@forEach
                 }
-                syncClickPointOverlay(pointId = point.id, center = pointCenter)
+                syncClickPointOverlay(pointId = point.id, center = clampPointCenter(pointCenter))
             }
         }
+        syncCenterDots(points)
+    }
+
+    private fun syncCenterDots(points: List<AutoClickPoint>) {
+        val centers = buildMap {
+            points.filter { it.id in pointViews }.forEach { point ->
+                put(point.id to false, clampPointCenter(IntOffset(point.x, point.y)))
+                if (point.actionType == AutoClickActionType.Swipe) {
+                    put(point.id to true, clampPointCenter(IntOffset(point.resolvedEndX, point.resolvedEndY)))
+                }
+            }
+        }
+        // 先添加新红点再移除旧红点，避免置顶时闪烁。
+        val staleKeys = if (centerDotsCovered) centerDots.keys.toList() else centerDots.keys.filter { it !in centers }
+        val staleDots = staleKeys.mapNotNull { centerDots.remove(it) }
+        centerDotsCovered = false
+        centers.forEach { (key, center) ->
+            val dot = centerDots[key]
+            if (dot == null) {
+                centerDots[key] = createCenterDot(center)
+            } else {
+                updateOverlayWindow(
+                    view = dot.view,
+                    params = dot.layoutParams,
+                    x = center.x - centerDotSizePx / 2,
+                    y = center.y - centerDotSizePx / 2,
+                    width = centerDotSizePx,
+                    height = centerDotSizePx
+                )
+            }
+        }
+        staleDots.forEach { removeManagedOverlayView(it.view) }
+    }
+
+    private fun createCenterDot(center: IntOffset): CenterDot {
+        val view = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(CENTER_DOT_COLOR)
+            }
+        }
+        val params = createLayoutParams(width = centerDotSizePx, height = centerDotSizePx).apply {
+            x = center.x - centerDotSizePx / 2
+            y = center.y - centerDotSizePx / 2
+            // 红点仅作标记，触摸始终交给下方气泡处理。
+            setTouchable(false)
+            if (overlaysLoweredForDialog) alpha = DIALOG_OVERLAY_ALPHA
+        }
+        addManagedOverlayView(view, params)
+        return CenterDot(view = view, layoutParams = params)
     }
 
     private fun clearPointOverlays() {
         pointViews.values.forEach(::removePointOverlayGroup)
         pointViews.clear()
+        centerDots.values.forEach { removeManagedOverlayView(it.view) }
+        centerDots.clear()
     }
 
     private fun rebuildPointOverlaysFromProfile() {
@@ -436,7 +502,8 @@ class FloatingWindowService : LifecycleService() {
 
         val lineSpec = buildSwipeLineSpec(start = start, end = end)
         updateOverlayWindow(
-            overlay = existing.line,
+            view = existing.line.view,
+            params = existing.line.layoutParams,
             x = lineSpec.x,
             y = lineSpec.y,
             width = lineSpec.width,
@@ -521,22 +588,30 @@ class FloatingWindowService : LifecycleService() {
             setTouchable(shouldPointOverlaysBeTouchableNow())
         }
         addManagedOverlayView(view, params)
+        centerDotsCovered = true
         return PointOverlay(view = view, layoutParams = params)
     }
 
     private fun moveBubble(overlay: PointOverlay, center: IntOffset) {
         val windowOffset = centerToWindowOffset(center)
-        updateOverlayWindow(overlay, windowOffset.x, windowOffset.y, bubbleSizePx, bubbleSizePx)
+        updateOverlayWindow(
+            view = overlay.view,
+            params = overlay.layoutParams,
+            x = windowOffset.x,
+            y = windowOffset.y,
+            width = bubbleSizePx,
+            height = bubbleSizePx
+        )
     }
 
     private fun updateOverlayWindow(
-        overlay: PointOverlay,
+        view: View,
+        params: WindowManager.LayoutParams,
         x: Int,
         y: Int,
         width: Int,
         height: Int,
     ) {
-        val params = overlay.layoutParams
         if (params.x == x && params.y == y && params.width == width && params.height == height) {
             return
         }
@@ -544,7 +619,7 @@ class FloatingWindowService : LifecycleService() {
         params.y = y
         params.width = width
         params.height = height
-        updateManagedOverlayView(overlay.view, params)
+        updateManagedOverlayView(view, params)
     }
 
     private fun removePointOverlayGroup(group: PointOverlayGroup?) {
@@ -599,23 +674,22 @@ class FloatingWindowService : LifecycleService() {
 
     private fun clampPanel(offset: IntOffset): IntOffset {
         val screen = getScreenSize()
-        val maxX = (screen.width - panelSize.width).coerceAtLeast(0)
-        val maxY = (screen.height - panelSize.height).coerceAtLeast(0)
+        val maxX = (screen.width - overlayOrigin.x - panelSize.width).coerceAtLeast(0)
+        val maxY = (screen.height - overlayOrigin.y - panelSize.height).coerceAtLeast(0)
         return IntOffset(
             x = offset.x.coerceIn(0, maxX),
             y = offset.y.coerceIn(0, maxY)
         )
     }
 
+    /** 把点位中心限制在屏幕内；气泡自身可以越过屏幕边缘，因此中心能到达最边上的像素。 */
     private fun clampPointCenter(center: IntOffset): IntOffset {
         val screen = getScreenSize()
-        val minX = bubbleHalfPx
-        val minY = bubbleHalfPx
-        val maxX = (screen.width - bubbleHalfPx).coerceAtLeast(minX)
-        val maxY = (screen.height - bubbleHalfPx).coerceAtLeast(minY)
+        val maxX = (screen.width - overlayOrigin.x - 1).coerceAtLeast(0)
+        val maxY = (screen.height - overlayOrigin.y - 1).coerceAtLeast(0)
         return IntOffset(
-            x = center.x.coerceIn(minX, maxX),
-            y = center.y.coerceIn(minY, maxY)
+            x = center.x.coerceIn(0, maxX),
+            y = center.y.coerceIn(0, maxY)
         )
     }
 
@@ -634,18 +708,19 @@ class FloatingWindowService : LifecycleService() {
             val location = IntArray(2)
             runCatching { view.getLocationOnScreen(location) }
                 .onSuccess {
-                    AutoClickCoordinator.updateOverlayCoordinateOffset(
-                        offsetX = location[0] - params.x,
-                        offsetY = location[1] - params.y
-                    )
+                    val origin = IntOffset(location[0] - params.x, location[1] - params.y)
+                    AutoClickCoordinator.updateOverlayCoordinateOffset(offsetX = origin.x, offsetY = origin.y)
+                    if (origin != overlayOrigin) {
+                        // 可用范围随原点变化，重新约束面板和点位。
+                        overlayOrigin = origin
+                        updatePanelOffset(panelOffset)
+                        syncPointOverlays(AutoClickCoordinator.profile.value.points)
+                    }
                 }
         }
     }
 
-    private fun getScreenSize(): IntSize {
-        val dm = resources.displayMetrics
-        return IntSize(dm.widthPixels, dm.heightPixels)
-    }
+    private fun getScreenSize(): IntSize = realScreenSize()
 
     private fun isPointCenterVisibleOnScreen(center: IntOffset): Boolean {
         val screen = getScreenSize()
@@ -665,16 +740,27 @@ class FloatingWindowService : LifecycleService() {
             if (pointEditDialog === dialog) {
                 pointEditDialog = null
             }
-            restoreOverlaysAfterPointEditDialog()
+            restoreOverlaysAfterDialog()
         }
         // 编辑期间隐藏动作悬浮层，避免遮挡弹窗。
-        lowerOverlaysForPointEditDialog()
+        lowerOverlaysForDialog()
         pointEditDialog = dialog
         if (!showAsOverlay(dialog)) {
             pointEditDialog = null
-            restoreOverlaysAfterPointEditDialog()
+            restoreOverlaysAfterDialog()
             toast("打开编辑框失败，请重试")
         }
+    }
+
+    private fun showAddActionDialog() {
+        val dialog = createAddActionDialog(this) { added ->
+            // 隐藏状态下新增点位时恢复显示，否则看不到新点位、无法调整位置。
+            if (added.actionType.usesScreenCoordinates) setPointsHidden(false)
+        }
+        dialog.setOnDismissListener { restoreOverlaysAfterDialog() }
+        // 新点位默认在屏幕中心，会挡住同样居中的菜单，需临时隐藏悬浮层。
+        lowerOverlaysForDialog()
+        if (!showAsOverlay(dialog)) restoreOverlaysAfterDialog()
     }
 
     /** Service 中弹出的对话框必须使用悬浮窗类型。 */
@@ -758,7 +844,9 @@ class FloatingWindowService : LifecycleService() {
         ).apply {
             x = 0
             y = 0
-            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            // 录制层铺满可用区域即可，不需要越界。
+            flags = (flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS.inv()) or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
         addManagedOverlayView(view, params)
         recordCaptureView = view
@@ -842,7 +930,9 @@ class FloatingWindowService : LifecycleService() {
             width,
             height,
             type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            // NO_LIMITS：允许窗口越过屏幕边缘。否则系统会把贴边的窗口推回屏幕内，
+            // 气泡中心到不了边缘，按面板位置测得的坐标原点也会出错，导致点击偏移。
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.START or Gravity.TOP
@@ -863,7 +953,7 @@ class FloatingWindowService : LifecycleService() {
     }
 
     private fun addManagedOverlayView(
-        view: ComposeView,
+        view: View,
         params: WindowManager.LayoutParams,
     ): Boolean {
         val useAccessibilityOverlay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -888,7 +978,7 @@ class FloatingWindowService : LifecycleService() {
     }
 
     private fun updateManagedOverlayView(
-        view: ComposeView,
+        view: View,
         params: WindowManager.LayoutParams,
     ) {
         when (viewHosts[view]) {
@@ -908,7 +998,7 @@ class FloatingWindowService : LifecycleService() {
         }
     }
 
-    private fun removeManagedOverlayView(view: ComposeView) {
+    private fun removeManagedOverlayView(view: View) {
         when (viewHosts.remove(view)) {
             OverlayHost.Accessibility -> {
                 AutoClickAccessibilityService.removeOverlayView(view)
@@ -969,7 +1059,7 @@ class FloatingWindowService : LifecycleService() {
         clearPointOverlays()
         viewHosts.clear()
         ignoreRecordInputUntilMillis = 0L
-        pointEditOverlayLowered = false
+        overlaysLoweredForDialog = false
         AutoClickCoordinator.stopRecording()
         _overlayVisible.value = false
     }
@@ -984,7 +1074,7 @@ class FloatingWindowService : LifecycleService() {
     private fun setPointOverlaysTouchable(touchable: Boolean) {
         pointViews.values.forEach { group ->
             group.overlays().forEach { overlay ->
-                val effective = touchable && !pointEditOverlayLowered && !overlay.alwaysNotTouchable
+                val effective = touchable && !overlaysLoweredForDialog && !overlay.alwaysNotTouchable
                 if (overlay.layoutParams.setTouchable(effective)) {
                     updateManagedOverlayView(overlay.view, overlay.layoutParams)
                 }
@@ -992,21 +1082,21 @@ class FloatingWindowService : LifecycleService() {
         }
     }
 
-    private fun lowerOverlaysForPointEditDialog() {
-        if (pointEditOverlayLowered) return
-        pointEditOverlayLowered = true
+    private fun lowerOverlaysForDialog() {
+        if (overlaysLoweredForDialog) return
+        overlaysLoweredForDialog = true
         setPanelOverlayTouchable(false)
         setPointOverlaysTouchable(false)
-        setPanelOverlayAlpha(EDIT_DIALOG_OVERLAY_ALPHA)
-        setPointOverlaysAlpha(EDIT_DIALOG_OVERLAY_ALPHA)
+        setPanelOverlayAlpha(DIALOG_OVERLAY_ALPHA)
+        setPointOverlaysAlpha(DIALOG_OVERLAY_ALPHA)
     }
 
-    private fun restoreOverlaysAfterPointEditDialog() {
-        if (!pointEditOverlayLowered) return
-        pointEditOverlayLowered = false
+    private fun restoreOverlaysAfterDialog() {
+        if (!overlaysLoweredForDialog) return
+        overlaysLoweredForDialog = false
         setPanelOverlayAlpha(1f)
         setPointOverlaysAlpha(1f)
-        // 面板只在编辑弹窗期间不可触摸；录制/执行中也必须能点“停止”。
+        // 面板只在弹窗期间不可触摸；录制/执行中也必须能点“停止”。
         setPanelOverlayTouchable(true)
         setPointOverlaysTouchable(shouldPointOverlaysBeTouchableNow())
     }
@@ -1028,14 +1118,15 @@ class FloatingWindowService : LifecycleService() {
 
     private fun setPointOverlaysAlpha(alpha: Float) {
         val safeAlpha = alpha.coerceIn(0f, 1f)
-        pointViews.values.forEach { group ->
-            group.overlays().forEach { overlay ->
-                val params = overlay.layoutParams
-                if (params.alpha == safeAlpha) return@forEach
-                params.alpha = safeAlpha
-                updateManagedOverlayView(overlay.view, params)
-            }
+        fun apply(view: View, params: WindowManager.LayoutParams) {
+            if (params.alpha == safeAlpha) return
+            params.alpha = safeAlpha
+            updateManagedOverlayView(view, params)
         }
+        pointViews.values.forEach { group ->
+            group.overlays().forEach { apply(it.view, it.layoutParams) }
+        }
+        centerDots.values.forEach { apply(it.view, it.layoutParams) }
     }
 
     private fun persistProfileBeforeClose(showFailureToast: Boolean): Boolean {
@@ -1059,7 +1150,7 @@ class FloatingWindowService : LifecycleService() {
         private const val RECORDED_SWIPE_QUICK_DISTANCE_PX = 8.0
         private const val RECORDED_SWIPE_QUICK_DURATION_MS = 120L
         private const val RECORD_CAPTURE_IGNORE_EXTRA_MS = 180L
-        private const val EDIT_DIALOG_OVERLAY_ALPHA = 0f
+        private const val DIALOG_OVERLAY_ALPHA = 0f
 
         private val _overlayVisible = MutableStateFlow(false)
         val overlayVisible: StateFlow<Boolean> = _overlayVisible.asStateFlow()
@@ -1107,6 +1198,11 @@ private data class PointOverlay(
     val view: ComposeView,
     val layoutParams: WindowManager.LayoutParams,
     val alwaysNotTouchable: Boolean = false,
+)
+
+private data class CenterDot(
+    val view: View,
+    val layoutParams: WindowManager.LayoutParams,
 )
 
 private enum class OverlayHost {
@@ -1297,6 +1393,8 @@ private fun TargetBubble(
     Box(
         modifier = Modifier
             .size(containerSize)
+            // 点位贴近左右边缘时，避免拖动被系统识别为返回手势。
+            .systemGestureExclusion()
             .pointerInput(Unit) {
                 detectTapGestures(onLongPress = { onLongPress() })
             }
