@@ -276,7 +276,7 @@ internal fun AutoClickScreen(
                             if (appIcon != null) {
                                 setImageDrawable(appIcon)
                             } else {
-                                setImageResource(R.mipmap.ic_launcher)
+                                setImageResource(R.drawable.icon)
                             }
                             contentDescription = "应用图标"
                         }

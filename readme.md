@@ -53,5 +53,5 @@ Release 构建需要本地提供 `keystore/release-signing.properties`，否则 
 - `app/src/main/java/com/example/littleclicker/autoclick`：自动点击数据模型、仓库、协调器和 NTP 客户端。
 - `app/src/main/java/com/example/littleclicker/service`：无障碍服务、动作悬浮窗服务、定时悬浮窗服务。
 - `app/src/main/java/com/example/littleclicker/ui`：Compose/Miuix 页面与通用 UI 工具。
-- `docs`：项目计划、模块说明、实现日志和 README 截图资源。
+- `docs`：模块说明、实现日志、编码经验和 README 截图资源。
 - `releases`：已导出的 APK/AAB 包。

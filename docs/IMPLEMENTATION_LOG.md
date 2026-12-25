@@ -1313,3 +1313,11 @@
   - `./gradlew :app:testDebugUnitTest :app:assembleDebug` 通过。
   - 在仓库外的临时副本中用 Robolectric 运行真实 `MainActivity`，覆盖浅色、深色、横屏共 18 项：拖动滚轮并确认定时、取消、保存与留空恢复、返回键关闭、状态栏图标外观，全部通过；截图确认界面正常。
   - 未进行真机验证。
+
+## 2026-12-25（清理初期遗留文件与 .gitignore）
+- 删除：
+  - 模板测试 `ExampleUnitTest`、`ExampleInstrumentedTest`。
+  - 过时文档：七阶段计划书 `AUTOMATION_CLICKER_PLAN.md`、已完成的 `需要优化的点.md`、停留在 1.8 的 `更新日志.txt`。
+  - 无引用资源：根目录 `icon.jpg`（与 `drawable/icon.jpg` 重复）、`raw/autoclick_tips.txt`、Android Studio 模板图标 `ic_launcher*`；首页图标的兜底资源改用 `drawable/icon`。
+- 取消跟踪 `.idea/`、`.agents/`：两者早已写入 `.gitignore`，但此前已被提交，忽略规则未生效。
+- `.gitignore` 按用途分组并合并 `app/.gitignore`，新增 `.kotlin/`、`*.hprof`、`Thumbs.db`、`desktop.ini`。
