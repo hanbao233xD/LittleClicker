@@ -1285,3 +1285,15 @@
   - `./gradlew :app:testDebugUnitTest :app:assembleDebug` 通过（26 项单元测试，新增 `panelCollapsed` 往返与非法字段裁剪用例）。
   - 当前环境未连接 Android 设备，未执行安装、logcat 与真机交互验证。
 
+
+## 2026-12-25（状态栏沉浸适配与 2.4 版本号）
+- 问题：浅色模式下状态栏图标为白色，在浅色页面上几乎不可见。
+- 原因：`targetSdk 36` 在 Android 15+ 强制全屏绘制并忽略主题中的 `statusBarColor`，而三个 Activity 均未设置系统栏图标外观，系统默认使用白色图标。
+- 修复内容：
+  - `MainActivity`、`ActionManageActivity`、`ConfigManageActivity` 在 `onCreate` 调用 `enableEdgeToEdge()`：状态栏透明，浅色模式黑色图标，深色模式白色图标。
+  - `values` / `values-night` 主题的状态栏由紫色改为透明，并分别设置 `windowLightStatusBar` 为 `true` / `false`，避免启动窗口闪色。
+  - 页面边距沿用 miuix `Scaffold` 默认的系统栏避让，无需改动布局。
+- 版本：`versionName` 2.3 → 2.4，`versionCode` 15 → 16。
+- 验证结果：
+  - `./gradlew :app:testDebugUnitTest :app:assembleDebug` 通过（26 项单元测试），APK 版本信息为 2.4 (16)。
+  - 提交时尚未完成模拟器或真机上的界面验证。

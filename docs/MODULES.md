@@ -1,6 +1,6 @@
 # LittleClicker 模块说明
 
-最后更新：2026-12-16
+最后更新：2026-12-25
 
 ## 1. 构建模块（Gradle）
 - 作用：管理 Android App 编译、依赖与 Compose 构建能力。
@@ -33,6 +33,7 @@
   - 两个 Tab：`自动点击`、`关于`。
   - 默认首页：`自动点击`。
   - 在入口处初始化 `AutoClickCoordinator`，供页面和服务共享状态。
+  - 系统栏沉浸：三个 Activity 均在 `onCreate` 调用 `enableEdgeToEdge()`，状态栏透明，图标在浅色模式为黑色、深色模式为白色；`values` / `values-night` 主题同步设置 `windowLightStatusBar`，覆盖启动窗口阶段。新增 Activity 时需同样处理。
   - 启动时运行时权限：用户确认协议后首次触发存储权限请求（按 Android 版本分支请求新旧权限），并通过幂等调度避免窗口焦点回调重复申请。
 
 ## 3.1 首次使用用户协议模块（UserAgreementGate + UserAgreementStore）
